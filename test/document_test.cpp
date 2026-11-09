@@ -1,0 +1,162 @@
+/************************************************************************
+ *
+ *  WinMDV - Renderer Unit Test
+ *
+ *  FILE:      document_test.cpp
+ *
+ *  PURPOSE:   Feeds the generated RTF to a real, hidden RichEdit control
+ *             and checks the text it ends up holding, so a test passes only
+ *             if Windows accepts the RTF, not merely if the string looks
+ *             right. Also covers file encodings and link decoding.
+ *
+ *             Run by CTest as markdown_rendering (build.ps1 -Test).
+ *
+ *  Update:    2026.11 Created for WinMDV
+ *
+ ************************************************************************/
+
+#include "document.h"
+#include <windows.h>
+#include <richedit.h>
+#include <iostream>
+#include <fstream>
+#include <stdexcept>
+
+namespace {
+
+void Check(bool condition, const char* message) {
+  if (!condition) throw std::runtime_error(message);
+}
+
+struct Stream {
+  const std::string& text;
+  size_t offset = 0;
+};
+
+DWORD CALLBACK Read(DWORD_PTR cookie, LPBYTE bytes, LONG count, LONG* copied) {
+  auto& source = *reinterpret_cast<Stream*>(cookie);
+  const auto size = std::min(source.text.size() - source.offset, static_cast<size_t>(count));
+  memcpy(bytes, source.text.data() + source.offset, size);
+  source.offset += size;
+  *copied = static_cast<LONG>(size);
+  return 0;
+}
+
+std::wstring NativeText(HWND reader, const winmdv::Document& document) {
+  Stream source{document.rtf};
+  EDITSTREAM stream{reinterpret_cast<DWORD_PTR>(&source), 0, Read};
+  SendMessageW(reader, EM_STREAMIN, SF_RTF, reinterpret_cast<LPARAM>(&stream));
+  Check(!stream.dwError, "RichEdit rejected the generated RTF");
+  std::wstring text(static_cast<size_t>(GetWindowTextLengthW(reader)) + 2, L'\0');
+  GETTEXTEX get{static_cast<DWORD>(text.size() * sizeof(wchar_t)), GT_DEFAULT, 1200, nullptr, nullptr};
+  const auto length = SendMessageW(reader, EM_GETTEXTEX, reinterpret_cast<WPARAM>(&get),
+    reinterpret_cast<LPARAM>(text.data()));
+  text.resize(static_cast<size_t>(length));
+  return text;
+}
+
+} // namespace
+
+int main() {
+  const HMODULE module = LoadLibraryW(L"Msftedit.dll");
+  const HWND reader = CreateWindowExW(0, MSFTEDIT_CLASS, L"", ES_MULTILINE,
+    0, 0, 1000, 800, nullptr, nullptr, nullptr, nullptr);
+  if (!reader) return 1;
+  const auto temporary = std::filesystem::temp_directory_path() /
+    (L"winmdv-encoding-" + std::to_wstring(GetCurrentProcessId()) + L".md");
+  try {
+    const auto document = winmdv::RenderMarkdown(
+      "# Hello **reader** &amp; `code`\n\n"
+      "A [link](https://example.com/a?x=1&amp;y=2) and ~~deleted~~ text.\n\n"
+      "| Name | Value |\n| --- | ---: |\n| alpha | **42** |\n\n"
+      "## After table\n\n"
+      "```cpp\nstd::string value = \"{\\\\}\";\n```\n\n"
+      "- [x] Done\n- [ ] Next\n\n"
+      "## After table\n\n"
+      "### \xe4\xb8\xad\xe6\x96\x87 \xf0\x9f\x98\x80\n");
+    const auto native = NativeText(reader, document);
+    Check(document.headings.size() == 4, "Heading count");
+    Check(document.headings[0].title == L"Hello reader & code", "Inline heading formatting");
+    Check(document.headings[1].slug == L"after-table", "Heading slug");
+    Check(document.headings[2].slug == L"after-table-1", "Duplicate heading slug");
+    Check(document.links.size() == 1, "Link count");
+    Check(document.links[0].target == L"https://example.com/a?x=1&y=2", "Link entity decoding");
+    Check(native.find(L"alpha") != std::wstring::npos, "Table content");
+    Check(native.find(L"After table") != std::wstring::npos, "Content after table");
+    Check(native.find(L"std::string value = \"{\\\\}\";") != std::wstring::npos, "Literal code and RTF escaping");
+    Check(native.find(L"\u4e2d\u6587 \xd83d\xde00") != std::wstring::npos, "CJK and surrogate pairs");
+    // Every heading and link must land exactly where RichEdit puts it, even
+    // after tables, inside list items and in nested links.
+    const auto placed = winmdv::RenderMarkdown(
+      "Intro\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | [cell](c.md) |\n\n"
+      "## After\n\n- ## Listed\n\n[![pic](p.png)](d.md) and [last](e.md)\n");
+    const auto placedText = NativeText(reader, placed);
+    for (const auto& heading : placed.headings) {
+      Check(placedText.compare(static_cast<size_t>(heading.sourcePosition), heading.title.size(), heading.title) == 0,
+        "Predicted heading position");
+    }
+    Check(placed.links.size() == 4, "Nested link count");
+    for (const auto& link : placed.links) {
+      Check(placedText.compare(static_cast<size_t>(link.sourceStart), link.label.size(), link.label) == 0,
+        "Predicted link position");
+    }
+    const auto anchors = winmdv::RenderMarkdown("# A\n# A-1\n# A\n# A\n");
+    Check(anchors.headings[0].slug == L"a" && anchors.headings[1].slug == L"a-1" &&
+      anchors.headings[2].slug == L"a-2" && anchors.headings[3].slug == L"a-3", "Unique slugs after a collision");
+    const auto light = winmdv::RenderMarkdown("# Light\n", 12000, winmdv::Theme::AyuLight);
+    Check(light.rtf.find("\\red250\\green250\\blue250") != std::string::npos, "Ayu Light page colour");
+    Check(NativeText(reader, light).find(L"Light") != std::wstring::npos, "Ayu Light renders");
+    const auto hostile = winmdv::RenderMarkdown("# {\\rtf1 injected}\n\n<script>alert(1)</script>\n");
+    const auto literal = NativeText(reader, hostile);
+    Check(literal.find(L"{\\rtf1 injected}") != std::wstring::npos, "RTF control injection escaped");
+    Check(literal.find(L"<script>") != std::wstring::npos, "HTML is displayed, never executed");
+    const auto entities = winmdv::RenderMarkdown("&#x1F600; &copy; &#x110000;\n");
+    const auto decoded = NativeText(reader, entities);
+    Check(decoded.find(L"\xd83d\xde00") != std::wstring::npos, "Numeric entity");
+    Check(decoded.find(L"\u00a9") != std::wstring::npos, "Named entity");
+    Check(entities.text.find(L"\ufffd") != std::wstring::npos, "Invalid entity");
+    Check(winmdv::ToUtf8(winmdv::FromUtf8("Hello \xe4\xb8\xad\xe6\x96\x87")) == "Hello \xe4\xb8\xad\xe6\x96\x87",
+      "UTF-8 round trip");
+    const auto write = [&](const std::string& bytes) {
+      std::ofstream output(temporary, std::ios::binary);
+      output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    };
+    const auto read = [&](winmdv::Encoding encoding = winmdv::Encoding::Unknown) {
+      return winmdv::ReadMarkdown(temporary, encoding);
+    };
+    write("\xef\xbb\xbf# UTF-8\n");
+    Check(read() == "# UTF-8\n", "UTF-8 BOM");
+    write(std::string("\xff\xfe#\0 \0", 6) + "\x2d\x4e");
+    Check(read() == "# \xe4\xb8\xad", "UTF-16 little endian");
+    write(std::string("\xfe\xff\0#\0 ", 6) + "\x4e\x2d");
+    Check(read() == "# \xe4\xb8\xad", "UTF-16 big endian");
+    write("# caf\xe9\n");
+    auto encoding = winmdv::Encoding::Unknown;
+    const auto ansi = winmdv::ReadMarkdown(temporary, encoding);
+    Check(ansi.starts_with("# caf") && encoding == winmdv::Encoding::Ansi, "ANSI fallback opens the file");
+    if (GetACP() == 1252 || GetACP() == CP_UTF8) Check(ansi == "# caf\xc3\xa9\n", "Windows-1252 fallback");
+    write("# caf\xe9");
+    Check(read().starts_with("# caf"), "ANSI file ending in a UTF-8 lead byte opens on first load");
+    write("# \xe4\xb8\xad\xe6\x96");
+    bool rejected = false;
+    try { read(winmdv::Encoding::Utf8); } catch (const std::exception&) { rejected = true; }
+    Check(rejected, "UTF-8 file cut off mid-character is a partial write, not ANSI");
+    write("");
+    Check(read().empty(), "Empty file");
+    Check(winmdv::DecodeUrl(L"my%20notes%2Ecaf%C3%A9.md") == L"my notes.caf\u00e9.md", "URL escapes");
+    Check(winmdv::DecodeUrl(L"100%.md") == L"100%.md", "Incomplete escape kept");
+    Check(winmdv::DecodeUrl(L"bad%FF.md") == L"bad%FF.md", "Invalid UTF-8 escape kept");
+    std::filesystem::remove(temporary);
+    std::cout << "PASS: native RTF tables, Markdown formatting, headings, links, Unicode, and escaping\n";
+  } catch (const std::exception& error) {
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
+    std::cerr << "FAIL: " << error.what() << "\n";
+    DestroyWindow(reader);
+    FreeLibrary(module);
+    return 1;
+  }
+  DestroyWindow(reader);
+  FreeLibrary(module);
+  return 0;
+}

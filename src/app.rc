@@ -1,0 +1,52 @@
+/************************************************************************
+ *
+ *  WinMDV - Resources
+ *
+ *  FILE:      app.rc
+ *
+ *  PURPOSE:   Application icon, About dialog and version information.
+ *
+ *  Update:    2026.11 Created for WinMDV
+ *
+ ************************************************************************/
+
+#include <windows.h>
+#include "resource.h"
+#include "version.h"
+
+IDI_WINMDV ICON "winmdv.ico"
+
+IDD_ABOUTBOX DIALOGEX 22, 17, 230, 140
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "About WinMDV"
+FONT 9, "Segoe UI"
+BEGIN
+  DEFPUSHBUTTON "OK", IDOK, 90, 118, 50, 16
+  ICON IDI_WINMDV, IDC_APP_ICON, 15, 20, 20, 20
+  LTEXT "WinMDV", IDC_APP_TITLE, 55, 14, 150, 16
+  LTEXT "MD File Viewer for Windows", IDC_APP_DESCRIPTION, 55, 30, 165, 16
+  LTEXT "", IDC_VERSION_TEXT, 55, 46, 150, 16
+  LTEXT "Copyright 2026 Tian Wang", IDC_COPYRIGHT_TEXT, 55, 62, 160, 16
+  LTEXT "Tian Wang @ Bellevue WA, USA", IDC_AUTHOR_TEXT, 55, 88, 165, 16
+END
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION WINMDV_VERSION_MAJOR,WINMDV_VERSION_MINOR,WINMDV_VERSION_PATCH,0
+ PRODUCTVERSION WINMDV_VERSION_MAJOR,WINMDV_VERSION_MINOR,WINMDV_VERSION_PATCH,0
+ FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "FileDescription", "WinMDV - MD File Viewer for Windows\0"
+      VALUE "ProductName", "WinMDV\0"
+      VALUE "FileVersion", WINMDV_VERSION_STRING "\0"
+      VALUE "ProductVersion", WINMDV_VERSION_STRING "\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
