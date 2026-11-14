@@ -24,6 +24,7 @@
  ************************************************************************/
 
 #include "document.h"
+#include "pictures.h"
 #include "resource.h"
 #include "version.h"
 
@@ -35,6 +36,7 @@
 #include <richedit.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <uxtheme.h>
 #include <algorithm>
 #include <chrono>
@@ -43,6 +45,7 @@
 #include <memory>
 #include <set>
 #include <sstream>
+#include <thread>
 
 namespace {
 
@@ -86,6 +89,9 @@ constexpr UINT RefreshTimer = 1;
 // render. The timer waits for a drag or resize to settle before doing it.
 constexpr UINT ReflowTimer = 2;
 constexpr UINT SmokeTimer = 3;
+// Applies the text size once a slider drag pauses, so a large document is
+// not rendered again for every pixel the mouse moves.
+constexpr UINT ScaleTimer = 4;
 constexpr UINT ScrollMessage = WM_APP + 1;   // sync the sidebar after RichEdit has scrolled
 constexpr UINT OpenMessage = WM_APP + 2;     // open files handed over by a second launch
 constexpr UINT WarnMessage = WM_APP + 3;     // report refused files once the window is up
@@ -101,6 +107,20 @@ constexpr int FindPreviousCommand = 106;
 constexpr int HideFindCommand = 107;
 constexpr int AboutCommand = 108;
 constexpr int ThemeCommand = 109;
+// Text size control at the right of the status line
+constexpr int SmallerCommand = 110;
+constexpr int LargerCommand = 111;
+constexpr int ResetScaleCommand = 112;
+constexpr int ScaleTrackCommand = 113;
+constexpr int PrintCommand = 114;
+// The tab menu (right-click on a tab); they act on `menuTab`.
+constexpr int CopyNameCommand = 115;
+constexpr int CopyPathCommand = 116;
+constexpr int RevealCommand = 117;
+constexpr int ReloadTabCommand = 118;
+constexpr int CloseTabCommand = 119;
+constexpr int ScaleStep = 10;      // percent per key press, wheel notch or "A" click
+constexpr int TextScaleTip = 1000; // tooltip id; the tab tools count up from 1
 
 struct Options {
   std::filesystem::path profile;   // --profile <dir>, keeps tests away from the real settings
@@ -128,6 +148,7 @@ struct Tab {
   std::set<std::wstring> collapsed;   // slugs of folded sidebar entries
   bool loaded = false;             // restored tabs load only when first shown
   int renderWidth = 0;             // twips the document was laid out for, 0 to force a render
+  int renderScale = 0;             // text size it was rendered at
 };
 
 // A clickable area of the hand-painted chrome.
@@ -163,13 +184,15 @@ std::wstring WindowText(HWND window) {
   return text;
 }
 
-// The text exactly as RichEdit holds it, table cell marks included, so that
-// character positions agree with EM_EXSETSEL. 1200 is the UTF-16 code page.
+// The text exactly as RichEdit stores it, table row and cell marks and
+// picture characters included, so that character positions agree with
+// EM_EXSETSEL (GT_DEFAULT leaves the row marks out). 1200 is the UTF-16
+// code page.
 std::wstring RichText(HWND view) {
   GETTEXTLENGTHEX length{GTL_NUMCHARS | GTL_PRECISE, 1200};
   const auto count = SendMessageW(view, EM_GETTEXTLENGTHEX, reinterpret_cast<WPARAM>(&length), 0);
   std::wstring text(static_cast<size_t>(count) + 2, L'\0');
-  GETTEXTEX get{static_cast<DWORD>(text.size() * sizeof(wchar_t)), GT_DEFAULT, 1200, nullptr, nullptr};
+  GETTEXTEX get{static_cast<DWORD>(text.size() * sizeof(wchar_t)), GT_RAWTEXT, 1200, nullptr, nullptr};
   const auto copied = SendMessageW(view, EM_GETTEXTEX, reinterpret_cast<WPARAM>(&get),
     reinterpret_cast<LPARAM>(text.data()));
   text.resize(static_cast<size_t>(copied));
@@ -180,6 +203,268 @@ void Fill(HDC dc, RECT rect, COLORREF color) {
   const HBRUSH brush = CreateSolidBrush(color);
   FillRect(dc, &rect, brush);
   DeleteObject(brush);
+}
+
+// `amount` of `over` laid on `base`, in percent; the hover highlight.
+COLORREF Mix(COLORREF base, COLORREF over, int amount) {
+  const auto blend = [&](BYTE from, BYTE to) { return static_cast<BYTE>(from + (to - from) * amount / 100); };
+  return RGB(blend(GetRValue(base), GetRValue(over)), blend(GetGValue(base), GetGValue(over)),
+    blend(GetBValue(base), GetBValue(over)));
+}
+
+// ===================== External editor =======================
+
+// The program Edit externally starts, chosen at startup. Notepad comes
+// first. Windows 11 lets Notepad be uninstalled (it is a Store app, and the
+// classic one an optional feature), so without it the file's own default
+// editor is used, and failing that the Open with dialog.
+struct Editor {
+  enum class Kind { None, Notepad, VsCode, NotepadPlusPlus, Sublime, Other };
+  Kind kind = Kind::None;
+  std::filesystem::path program;
+};
+
+bool IsFile(const std::filesystem::path& path) {
+  const DWORD attributes = GetFileAttributesW(path.c_str());
+  return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// " " and Windows' text for an error code, or nothing.
+std::wstring SystemMessage(DWORD error) {
+  if (!error) return {};
+  wchar_t* text = nullptr;
+  const DWORD length = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+    nullptr, error, 0, reinterpret_cast<wchar_t*>(&text), 0, nullptr);
+  std::wstring message = length ? L" " + std::wstring(text, length) : L" Error " + std::to_wstring(error) + L".";
+  LocalFree(text);
+  while (!message.empty() && std::iswspace(message.back())) message.pop_back();
+  return message;
+}
+
+// Editors with a command line option for the line to open at.
+Editor::Kind EditorKind(const std::filesystem::path& program) {
+  std::wstring name = program.filename().wstring();
+  std::transform(name.begin(), name.end(), name.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+  if (name == L"notepad.exe") return Editor::Kind::Notepad;
+  if (name == L"code.exe" || name == L"code - insiders.exe" || name == L"vscodium.exe") return Editor::Kind::VsCode;
+  if (name == L"notepad++.exe") return Editor::Kind::NotepadPlusPlus;
+  if (name == L"sublime_text.exe") return Editor::Kind::Sublime;
+  return Editor::Kind::Other;
+}
+
+// Every editor worth trying, best first, so one that will not start (an
+// app alias can fail with "The file cannot be accessed by the system")
+// falls through to the next.
+std::vector<Editor> FindEditors() {
+  std::vector<Editor> editors;
+  // The Store Notepad's app execution alias first: it is the tabbed Notepad
+  // that typing "notepad" starts. Without it (the app removed, or the
+  // alias turned off in Settings) the classic one is used.
+  std::vector<std::filesystem::path> notepads;
+  PWSTR local = nullptr;
+  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)))
+    notepads.push_back(std::filesystem::path(local) / L"Microsoft\\WindowsApps\\notepad.exe");
+  CoTaskMemFree(local);
+  wchar_t folder[MAX_PATH]{};
+  if (GetSystemDirectoryW(folder, MAX_PATH)) notepads.push_back(std::filesystem::path(folder) / L"notepad.exe");
+  if (GetWindowsDirectoryW(folder, MAX_PATH)) notepads.push_back(std::filesystem::path(folder) / L"notepad.exe");
+  for (const auto& notepad : notepads) {
+    if (IsFile(notepad)) editors.push_back({Editor::Kind::Notepad, notepad});
+  }
+  wchar_t self[MAX_PATH]{};
+  GetModuleFileNameW(nullptr, self, MAX_PATH);
+  // An "edit" verb is the user's editor of choice; an "open" verb for .md
+  // may be WinMDV, this copy or another, which is skipped; .txt is plain text's editor.
+  const std::pair<const wchar_t*, const wchar_t*> associations[] = {
+    {L".md", L"edit"}, {L".md", L"open"}, {L".txt", L"edit"}, {L".txt", L"open"}};
+  for (const auto& [type, verb] : associations) {
+    wchar_t program[2 * MAX_PATH]{};
+    DWORD size = ARRAYSIZE(program);
+    if (FAILED(AssocQueryStringW(ASSOCF_NOTRUNCATE | ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE, type, verb,
+      program, &size))) continue;
+    const std::filesystem::path path(program);
+    std::error_code error;
+    if (!IsFile(path) || std::filesystem::equivalent(path, self, error) || !_wcsicmp(path.filename().c_str(), L"WinMDV.exe")) continue;
+    if (std::none_of(editors.begin(), editors.end(), [&](const Editor& known) {
+      return std::filesystem::equivalent(known.program, path, error); }))
+      editors.push_back({EditorKind(path), path});
+  }
+  return editors;
+}
+
+std::wstring EditorArguments(Editor::Kind kind, const std::filesystem::path& file, const winmdv::SourcePlace& place) {
+  const auto at = file.wstring() + L":" + std::to_wstring(place.line) + L":" + std::to_wstring(place.column);
+  switch (kind) {
+    case Editor::Kind::VsCode: return L"--goto \"" + at + L"\"";
+    case Editor::Kind::NotepadPlusPlus:
+      return L"-n" + std::to_wstring(place.line) + L" -c" + std::to_wstring(place.column) + L" \"" + file.wstring() + L"\"";
+    case Editor::Kind::Sublime: return L"\"" + at + L"\"";
+    default: return L"\"" + file.wstring() + L"\"";
+  }
+}
+
+// The Notepad window showing `name` in its active tab, and that tab's text
+// control: a RichEdit in Windows 11 Notepad, one per tab with only the
+// active one visible, or the classic Notepad's Edit control.
+std::pair<HWND, HWND> FindNotepad(const std::wstring& name) {
+  struct Search { const std::wstring& name; HWND top = nullptr; HWND text = nullptr; } search{name};
+  EnumWindows([](HWND window, LPARAM parameter) -> BOOL {
+    auto& found = *reinterpret_cast<Search*>(parameter);
+    wchar_t type[64]{};
+    GetClassNameW(window, type, ARRAYSIZE(type));
+    if (wcscmp(type, L"Notepad") || !IsWindowVisible(window)) return TRUE;
+    auto title = WindowText(window);
+    if (!title.empty() && title[0] == L'*') title.erase(0, 1);
+    if (title.size() <= found.name.size() || title[found.name.size()] != L' ' ||
+      CompareStringOrdinal(title.c_str(), static_cast<int>(found.name.size()), found.name.c_str(),
+        static_cast<int>(found.name.size()), TRUE) != CSTR_EQUAL) return TRUE;
+    found.top = window;
+    found.text = nullptr;
+    EnumChildWindows(window, [](HWND child, LPARAM inner) -> BOOL {
+      auto& text = *reinterpret_cast<HWND*>(inner);
+      wchar_t kind[64]{};
+      GetClassNameW(child, kind, ARRAYSIZE(kind));
+      if (IsWindowVisible(child) && (!wcscmp(kind, L"RichEditD2DPT") || !wcscmp(kind, L"Edit"))) {
+        text = child;
+        return FALSE;
+      }
+      return TRUE;
+    }, reinterpret_cast<LPARAM>(&found.text));
+    return !found.text;
+  }, reinterpret_cast<LPARAM>(&search));
+  return {search.top, search.text};
+}
+
+// Where to put Notepad's caret. Windows 11 Notepad shows a .md file either
+// as plain text, where the source place applies, or formatted, as WinMDV
+// does; there the place is found by the text shown: `snippet` is the text
+// at the reading position and the `occurrence`th (0 based) of its kind,
+// with the nearest heading above as a second choice.
+struct NotepadTarget {
+  std::wstring name;               // file name, as Notepad's title shows it
+  winmdv::SourcePlace place;
+  winmdv::SourcePlace end;         // the place at the end of the file
+  std::wstring snippet;
+  size_t occurrence = 0;
+  std::wstring heading;
+  size_t headingOccurrence = 0;
+  double height = 0;               // the place's height in WinMDV's reader, 0 top to 1 bottom
+};
+
+// The `occurrence`th match of `needle`, or the last one when there are
+// fewer; npos when there is none.
+size_t FindOccurrence(const std::wstring& text, const std::wstring& needle, size_t occurrence) {
+  if (needle.empty()) return std::wstring::npos;
+  size_t found = std::wstring::npos;
+  for (size_t at = text.find(needle); at != std::wstring::npos; at = text.find(needle, at + 1)) {
+    found = at;
+    if (!occurrence--) break;
+  }
+  return found;
+}
+
+size_t CountBefore(const std::wstring& text, const std::wstring& needle, size_t end) {
+  size_t count = 0;
+  if (needle.empty()) return count;
+  for (size_t at = text.find(needle); at != std::wstring::npos && at < end; at = text.find(needle, at + 1)) ++count;
+  return count;
+}
+
+// Notepad has no command line option for a line. Once it shows the file,
+// the caret is moved with edit control messages, which work across
+// processes (WM_GETTEXT is copied over by Windows, the others carry only
+// numbers), and the line is put at the height WinMDV showed it at. Runs
+// on its own thread: Notepad can take a while to start, and a large file
+// loads in the background.
+void BringToFront(HWND window);
+
+void PlaceNotepadCaret(NotepadTarget target) {
+  std::thread([target = std::move(target)] {
+    const auto send = [](HWND control, UINT message, WPARAM wParam, LPARAM lParam) {
+      DWORD_PTR result = 0;
+      SendMessageTimeoutW(control, message, wParam, lParam, SMTO_ABORTIFHUNG, 2000, &result);
+      return static_cast<LONG_PTR>(result);
+    };
+    // RichEdit counts each line end as one character but reports its length
+    // and text with CR LF ends; the classic Edit control holds whatever the
+    // file has.
+    const auto& place = target.place;
+    const auto& end = target.end;
+    const long crlfLength = end.richEditOffset + static_cast<long>(end.line) - 1;
+    const auto deadline = Clock::now() + std::chrono::seconds(15);
+    long lastLength = -1;
+    int steady = 0;
+    for (Sleep(300); Clock::now() < deadline; Sleep(100)) {
+      const auto [top, text] = FindNotepad(target.name);
+      if (!text) continue;
+      const long length = static_cast<long>(send(text, WM_GETTEXTLENGTH, 0, 0));
+      steady = length == lastLength ? steady + 1 : 0;
+      lastLength = length;
+      // Loaded when the length is that of the plain file, or has stopped
+      // changing (formatted, decoded differently, or changed since).
+      if (length != crlfLength && length != end.editOffset && (length <= 0 || steady < 5)) continue;
+      wchar_t kind[64]{};
+      GetClassNameW(text, kind, ARRAYSIZE(kind));
+      long offset = -1;
+      if (!wcscmp(kind, L"Edit")) {
+        offset = length == crlfLength ? place.richEditOffset + static_cast<long>(place.line) - 1 : place.editOffset;
+      } else if (length == crlfLength) {
+        offset = place.richEditOffset;
+      } else {
+        // The length may count a line end as one character while the text
+        // comes with CR LF, so there is room for both.
+        std::wstring shown(static_cast<size_t>(length) * 2 + 1, L'\0');
+        shown.resize(static_cast<size_t>(send(text, WM_GETTEXT, shown.size(), reinterpret_cast<LPARAM>(shown.data()))));
+        auto at = FindOccurrence(shown, target.snippet, target.occurrence);
+        if (at == std::wstring::npos) at = FindOccurrence(shown, target.heading, target.headingOccurrence);
+        if (at != std::wstring::npos) offset = static_cast<long>(at - CountBefore(shown, L"\r\n", at));
+      }
+      // Scrolled only by bringing the caret into view, as Notepad's own Go
+      // To and Find do: its smooth wheel and touchpad scrolling carries on
+      // from where its own scrolling left the view, so a view moved by
+      // EM_LINESCROLL jumped back at the first turn of the wheel. Bringing
+      // a line into view from below puts it at the top edge, so the view
+      // goes to the end first, then to the reading line, then up to the
+      // line that leaves the reading line at WinMDV's height.
+      const auto reveal = [&](long at) {
+        send(text, EM_SETSEL, static_cast<WPARAM>(at), at);
+        send(text, EM_SCROLLCARET, 0, 0);
+      };
+      // The edit control form of EM_POSFROMCHAR, which RichEdit also takes;
+      // positions above the view are negative.
+      const auto lineY = [&](LONG_PTR line) {
+        const auto start = send(text, EM_LINEINDEX, static_cast<WPARAM>(line), 0);
+        return static_cast<int>(static_cast<short>(HIWORD(send(text, EM_POSFROMCHAR, static_cast<WPARAM>(start), 0))));
+      };
+      // A just opened tab can still reset its caret, so the move is checked
+      // once more after a moment.
+      for (int attempt = 0; offset >= 0 && attempt < 2; ++attempt) {
+        offset = std::clamp(offset, 0L, length);
+        const auto line = send(text, EM_LINEFROMCHAR, static_cast<WPARAM>(offset), 0);
+        if (attempt && send(text, EM_LINEFROMCHAR, static_cast<WPARAM>(-1), 0) == line) break;
+        reveal(length);
+        reveal(offset);
+        RECT client{};
+        GetClientRect(text, &client);
+        const int lineTop = lineY(line);
+        // The whole line stays in view, however tall Notepad draws it.
+        const auto lines = send(text, EM_GETLINECOUNT, 0, 0);
+        const int lineHeight = line + 1 < lines ? lineY(line + 1) - lineTop : 0;
+        const int room = std::min(static_cast<int>(std::lround(target.height * client.bottom)),
+          static_cast<int>(client.bottom) - lineHeight);
+        auto first = line;
+        while (first > 0 && lineTop - lineY(first - 1) <= room) --first;
+        if (first < line) {
+          reveal(static_cast<long>(send(text, EM_LINEINDEX, static_cast<WPARAM>(first), 0)));
+          send(text, EM_SETSEL, static_cast<WPARAM>(offset), offset);
+        }
+        Sleep(500);
+      }
+      if (IsIconic(top)) ShowWindow(top, SW_RESTORE);
+      BringToFront(top);
+      return;
+    }
+  }).detach();
 }
 
 // ===================== Settings file =======================
@@ -218,6 +503,24 @@ std::filesystem::path ProfilePath(const Options& options) {
   return state;
 }
 
+// Windows refuses SetForegroundWindow from a background process and flashes
+// the taskbar button instead. Joining the input queue of the window that has
+// the foreground lets this thread activate its own window, which is what the
+// user asked for by opening a file. A minimized window needs none of this:
+// SW_RESTORE activates it.
+void BringToFront(HWND window) {
+  if (SetForegroundWindow(window) && GetForegroundWindow() == window) return;
+  const HWND foreground = GetForegroundWindow();
+  const DWORD foregroundThread = foreground ? GetWindowThreadProcessId(foreground, nullptr) : 0;
+  const DWORD thisThread = GetCurrentThreadId();
+  const bool attached = foregroundThread && foregroundThread != thisThread
+    && AttachThreadInput(thisThread, foregroundThread, TRUE);
+  BringWindowToTop(window);
+  SetForegroundWindow(window);
+  SetActiveWindow(window);
+  if (attached) AttachThreadInput(thisThread, foregroundThread, FALSE);
+}
+
 // ===================== Application =======================
 
 class App {
@@ -225,6 +528,7 @@ public:
   Options options;
   std::filesystem::path state;     // settings.ini
   std::vector<Tab> tabs;
+  winmdv::PictureCache pictures;   // decoded inline pictures, shared by all tabs
   HWND window = nullptr;
   HWND reader = nullptr;           // read-only RichEdit
   HWND tree = nullptr;             // contents sidebar
@@ -233,10 +537,18 @@ public:
   HWND tips = nullptr;             // tooltips with the full path of each tab
   HFONT font = nullptr;
   HFONT smallFont = nullptr;
+  HFONT tocFont = nullptr;         // follows the text size
+  HFONT largeLetterFont = nullptr; // the big "A" of the text size control
   const Palette* colors = &AyuDark;
   HBRUSH editBrush = nullptr;
   HBRUSH dialogBrush = nullptr;
   std::vector<Hit> hits;           // rebuilt on every paint
+  // The painted control under the mouse, drawn highlighted so it is plain
+  // what can be clicked: its command (0 for none) and, for a tab, its index.
+  int hotCommand = 0;
+  int hotTab = -1;
+  bool trackingMouse = false;      // asked for WM_MOUSELEAVE
+  std::vector<Editor> editors = FindEditors();
   std::vector<HTREEITEM> treeItems;   // the first headings, up to MaxContents
   std::vector<std::wstring> refused;  // files not opened because MaxTabs were open
   std::vector<std::wstring> incoming; // paths from a second launch, opened by OpenMessage
@@ -251,6 +563,14 @@ public:
   bool tocVisible = true;
   bool findVisible = false;
   bool dragging = false;
+  // Text size in percent. `textScale` is what the documents are rendered at;
+  // `shownScale` is what the slider shows, ahead of it during a drag.
+  int textScale = 100;
+  int shownScale = 100;
+  bool draggingScale = false;
+  int wheelRemainder = 0;          // part notches from precision wheels and touchpads
+  RECT scaleTrack{};               // slider track, as last painted
+  RECT scaleArea{};                // whole text size control, for its tooltip and the wheel
   // Guards against our own tree changes being taken for user clicks, which
   // would otherwise jump the document while the sidebar is rebuilt or synced.
   bool rebuildingTree = false;
@@ -266,6 +586,7 @@ public:
   int pressedTab = -1;
   POINT pressedAt{};
   bool draggingTab = false;
+  int menuTab = -1;                // the tab last right-clicked, for the tab menu commands
   std::wstring status;
   Clock::time_point started;
   double startupMs = 0;            // launch to first frame on screen
@@ -277,12 +598,17 @@ public:
   ~App() {
     if (font) DeleteObject(font);
     if (smallFont) DeleteObject(smallFont);
+    if (tocFont) DeleteObject(tocFont);
+    if (largeLetterFont) DeleteObject(largeLetterFont);
     if (editBrush) DeleteObject(editBrush);
     if (dialogBrush) DeleteObject(dialogBrush);
   }
 
   // 96 dpi design pixels to physical pixels for the window's monitor.
   int Px(int value) const { return MulDiv(value, static_cast<int>(dpi), 96); }
+
+  // The same, also scaled to the text size, for the contents sidebar.
+  int ScaledPx(int value) const { return MulDiv(Px(value), textScale, 100); }
 
   int TabRows() const { return tabs.size() > TabsPerRow ? 2 : 1; }
 
@@ -323,6 +649,7 @@ public:
     write(L"SidebarWidth", std::to_wstring(sidebarWidth));
     write(L"TocVisible", tocVisible ? L"1" : L"0");
     write(L"Theme", colors->dark ? L"dark" : L"light");
+    write(L"TextScale", std::to_wstring(textScale));
     for (size_t i = 0; i < tabs.size(); ++i) {
       const auto suffix = std::to_wstring(i);
       write(L"File" + suffix, tabs[i].path.wstring());
@@ -351,6 +678,7 @@ public:
     sidebarWidth = std::clamp(ReadNumber(L"SidebarWidth", 280), 180, 600);
     tocVisible = ReadNumber(L"TocVisible", 1) != 0;
     colors = ReadSetting(L"Theme") == L"light" ? &AyuLight : &AyuDark;
+    textScale = shownScale = SnapScale(ReadNumber(L"TextScale", 100));
     if (options.smoke) return;
     // Older versions allowed 100 tabs; files beyond MaxTabs are reported.
     const int count = std::clamp(ReadNumber(L"Count", 0), 0, 100);
@@ -387,13 +715,17 @@ public:
   void CreateFonts() {
     if (font) DeleteObject(font);
     if (smallFont) DeleteObject(smallFont);
+    if (largeLetterFont) DeleteObject(largeLetterFont);
     font = CreateFontW(-Px(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
       DEFAULT_PITCH, L"Segoe UI");
     smallFont = CreateFontW(-Px(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
       DEFAULT_PITCH, L"Segoe UI");
-    SendMessageW(tree, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+    largeLetterFont = CreateFontW(-Px(17), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+      DEFAULT_PITCH, L"Segoe UI");
+    CreateTocFont();
     SendMessageW(search, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     // The narrowest tab still shows five characters of the name and the
     // ellipsis, plus the left inset and the close box.
@@ -406,11 +738,98 @@ public:
     minimumTabWidth = extent.cx + Px(10 + 27 + 4);
   }
 
+  // The contents sidebar is sized with the document: 14 pixel titles in
+  // 29 pixel rows at 100 %, against the reader's 16 pixel (12 pt) body text.
+  void CreateTocFont() {
+    if (tocFont) DeleteObject(tocFont);
+    tocFont = CreateFontW(-ScaledPx(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+      DEFAULT_PITCH, L"Segoe UI");
+    SendMessageW(tree, WM_SETFONT, reinterpret_cast<WPARAM>(tocFont), TRUE);
+    // After the font, which would otherwise pick its own row height.
+    TreeView_SetIndent(tree, ScaledPx(14));
+    TreeView_SetItemHeight(tree, ScaledPx(29));
+  }
+
+  // ===================== Text size =======================
+
+  static int SnapScale(int percent) {
+    const int snapped = (percent + ScaleStep / 2) / ScaleStep * ScaleStep;
+    return std::clamp(snapped, winmdv::MinTextScale, winmdv::MaxTextScale);
+  }
+
+  // Renders every document and the sidebar at a new text size. The line at
+  // the top of the reader stays at the top. Other tabs keep their place
+  // approximately, by scaling their scroll offsets.
+  void SetTextScale(int percent) {
+    KillTimer(window, ScaleTimer);
+    percent = SnapScale(percent);
+    shownScale = percent;
+    if (percent == textScale) {
+      InvalidateRect(window, &scaleArea, FALSE);
+      return;
+    }
+    auto* tab = Current();
+    long anchor = -1;
+    if (tab && tab->loaded) {
+      RECT text{};
+      SendMessageW(reader, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&text));
+      POINTL corner{text.left, text.top};
+      anchor = static_cast<long>(SendMessageW(reader, EM_CHARFROMPOS, 0, reinterpret_cast<LPARAM>(&corner)));
+    }
+    CaptureScroll();
+    for (auto& other : tabs) {
+      other.scroll.y = MulDiv(other.scroll.y, percent, textScale);
+      other.clamped = false;
+    }
+    textScale = percent;
+    CreateTocFont();
+    if (tab) {
+      LoadCurrent();
+      if (anchor >= 0 && tab->loaded) {
+        POINT point{};
+        SendMessageW(reader, EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&point), anchor);
+        RECT text{};
+        SendMessageW(reader, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&text));
+        POINT scroll{};
+        SendMessageW(reader, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+        scroll.y = std::max(0L, scroll.y + point.y - text.top);
+        SendMessageW(reader, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+        CaptureScroll();
+        PostMessageW(window, ScrollMessage, 0, 0);
+      }
+    } else Welcome();
+    Save();
+  }
+
+  // Slider position to text size, while dragging. The slider moves at once;
+  // the documents follow when the mouse rests or is released.
+  void DragScale(int x) {
+    const int width = std::max(1L, scaleTrack.right - scaleTrack.left);
+    const int offset = std::clamp(x - static_cast<int>(scaleTrack.left), 0, width);
+    const int percent = SnapScale(winmdv::MinTextScale +
+      MulDiv(offset, winmdv::MaxTextScale - winmdv::MinTextScale, width));
+    if (percent == shownScale) return;
+    shownScale = percent;
+    InvalidateRect(window, &scaleArea, FALSE);
+    SetTimer(window, ScaleTimer, 150, nullptr);
+  }
+
+  // A wheel notch is one step; precision wheels send part notches, which
+  // are added up.
+  void WheelScale(int delta) {
+    wheelRemainder += delta;
+    const int notches = wheelRemainder / WHEEL_DELTA;
+    if (!notches) return;
+    wheelRemainder -= notches * WHEEL_DELTA;
+    SetTextScale(shownScale + notches * ScaleStep);
+  }
+
   // Toolbar buttons in order; widths in 96 dpi pixels.
   struct Button { int command; int width; };
   static constexpr Button Buttons[] = {
     {OpenCommand, 68}, {FindCommand, 68}, {EditCommand, 123}, {ReloadCommand, 68},
-    {TocCommand, 94}, {ThemeCommand, 94}, {AboutCommand, 68}
+    {PrintCommand, 68}, {TocCommand, 94}, {ThemeCommand, 94}, {AboutCommand, 68}
   };
 
   // The narrowest client area that keeps every toolbar button and, with
@@ -467,8 +886,13 @@ public:
     tips = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
       CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, window, nullptr, nullptr, nullptr);
     SendMessageW(tree, CCM_SETUNICODEFORMAT, TRUE, 0);
-    TreeView_SetIndent(tree, Px(14));
-    TreeView_SetItemHeight(tree, Px(29));
+    TTTOOLINFOW scaleTip{};
+    scaleTip.cbSize = sizeof(scaleTip);
+    scaleTip.uFlags = TTF_SUBCLASS;
+    scaleTip.hwnd = window;
+    scaleTip.uId = TextScaleTip;
+    scaleTip.lpszText = LPSTR_TEXTCALLBACKW;
+    SendMessageW(tips, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&scaleTip));
     ApplyTheme();
     SendMessageW(reader, EM_EXLIMITTEXT, 0, 128 * 1024 * 1024);   // characters; the default is 32K
     SendMessageW(reader, EM_SETUNDOLIMIT, 0, 0);                   // read-only, no undo memory
@@ -667,7 +1091,7 @@ public:
     InvalidateRect(window, nullptr, FALSE);
     if (options.smoke) return;
     ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
-    SetForegroundWindow(window);
+    BringToFront(window);
     MessageBoxW(window, message.c_str(), L"WinMDV", MB_OK | MB_ICONWARNING);
   }
 
@@ -735,15 +1159,16 @@ public:
       L"Ctrl+F  Find     Ctrl+Tab  Switch tabs     Ctrl+W  Close tab\r"
       L"Drag a tab to move it\r"
       L"Ctrl+B  Toggle contents     Ctrl+E  Edit externally\r"
+      L"Ctrl+P  Print (choose Microsoft Print to PDF for a PDF)\r"
       L"Ctrl+T  Switch between Ayu Dark and Ayu Light\r"
       L"F1  About WinMDV\r"
-      L"Ctrl+Plus / Minus  Zoom     Ctrl+0  Reset zoom\r\r"
+      L"Ctrl+Plus / Minus  Text size     Ctrl+0  Normal size\r\r"
       L"Your tabs and reading positions are saved in %USERPROFILE%\\.winmdv\\settings.ini.");
     CHARFORMAT2W format{};
     format.cbSize = sizeof(format);
     format.dwMask = CFM_COLOR | CFM_FACE | CFM_SIZE;
     format.crTextColor = colors->foreground;
-    format.yHeight = 260;
+    format.yHeight = MulDiv(260, textScale, 100);   // twips
     wcscpy_s(format.szFaceName, L"Segoe UI");
     SendMessageW(reader, EM_SETCHARFORMAT, SCF_ALL, reinterpret_cast<LPARAM>(&format));
     TreeView_DeleteAllItems(tree);
@@ -756,7 +1181,10 @@ public:
     Stream input{tab.document.rtf};
     EDITSTREAM stream{reinterpret_cast<DWORD_PTR>(&input), 0, StreamIn};
     SendMessageW(reader, WM_SETREDRAW, FALSE, 0);
+    // A read-only RichEdit drops pictures while streaming RTF in.
+    SendMessageW(reader, EM_SETREADONLY, FALSE, 0);
     SendMessageW(reader, EM_STREAMIN, SF_RTF, reinterpret_cast<LPARAM>(&stream));
+    SendMessageW(reader, EM_SETREADONLY, TRUE, 0);
     if (stream.dwError) throw std::runtime_error("Native Markdown rendering failed.");
     // The renderer predicts where RichEdit puts each heading and link. The
     // prediction is checked against RichEdit's actual text, and only when it
@@ -823,6 +1251,108 @@ public:
     InvalidateRect(reader, nullptr, TRUE);
   }
 
+  // Inline pictures for a tab, resolved against the folder of its file.
+  winmdv::PictureSource Pictures(const Tab& tab) {
+    return [this, folder = tab.path.parent_path()](const std::wstring& target) {
+      return pictures.Find(folder, target);
+    };
+  }
+
+  // Prints the current document through the standard print dialog;
+  // "Microsoft Print to PDF" makes a PDF. The page is always laid out in
+  // Ayu Light at normal size, whatever the screen shows, so dark mode never
+  // prints white-on-black and the text size slider never changes the paper.
+  void Print() {
+    auto* tab = Current();
+    if (!tab || !tab->loaded) return;
+    PRINTDLGW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = window;
+    dialog.Flags = PD_RETURNDC | PD_NOSELECTION | PD_NOPAGENUMS | PD_USEDEVMODECOPIESANDCOLLATE;
+    if (!PrintDlgW(&dialog)) return;
+    struct Job {
+      PRINTDLGW& dialog;
+      HWND edit = nullptr;
+      ~Job() {
+        if (edit) DestroyWindow(edit);
+        if (dialog.hDC) DeleteDC(dialog.hDC);
+        if (dialog.hDevMode) GlobalFree(dialog.hDevMode);
+        if (dialog.hDevNames) GlobalFree(dialog.hDevNames);
+      }
+    } job{dialog};
+    const HDC printer = dialog.hDC;
+    if (!printer) throw std::runtime_error("The printer could not be opened.");
+
+    // Twips relative to the printable area, which starts at the physical
+    // offset; margins of 3/4 inch from the paper edge where the printer allows.
+    const int dpiX = GetDeviceCaps(printer, LOGPIXELSX);
+    const int dpiY = GetDeviceCaps(printer, LOGPIXELSY);
+    const auto twipsX = [&](int pixels) { return MulDiv(pixels, 1440, dpiX); };
+    const auto twipsY = [&](int pixels) { return MulDiv(pixels, 1440, dpiY); };
+    const int offsetX = twipsX(GetDeviceCaps(printer, PHYSICALOFFSETX));
+    const int offsetY = twipsY(GetDeviceCaps(printer, PHYSICALOFFSETY));
+    const int paperWidth = twipsX(GetDeviceCaps(printer, PHYSICALWIDTH));
+    const int paperHeight = twipsY(GetDeviceCaps(printer, PHYSICALHEIGHT));
+    const int printableWidth = twipsX(GetDeviceCaps(printer, HORZRES));
+    const int printableHeight = twipsY(GetDeviceCaps(printer, VERTRES));
+    constexpr int Margin = 1080;
+    RECT body{std::max(0, Margin - offsetX), std::max(0, Margin - offsetY),
+      std::min(printableWidth, paperWidth - Margin - offsetX), std::min(printableHeight, paperHeight - Margin - offsetY)};
+    if (body.right - body.left < 1440 || body.bottom - body.top < 1440)
+      throw std::runtime_error("The paper is too small to print on.");
+
+    const auto document = winmdv::RenderMarkdown(tab->source, body.right - body.left - 60, winmdv::Theme::AyuLight, 100,
+      Pictures(*tab));
+    job.edit = CreateWindowExW(0, MSFTEDIT_CLASS, L"", WS_CHILD | ES_MULTILINE, 0, 0, 0, 0, window, nullptr,
+      GetModuleHandleW(nullptr), nullptr);
+    if (!job.edit) throw std::runtime_error("Cannot create the print layout.");
+    SendMessageW(job.edit, EM_EXLIMITTEXT, 0, -1);
+    Stream input{document.rtf};
+    EDITSTREAM stream{reinterpret_cast<DWORD_PTR>(&input), 0, StreamIn};
+    SendMessageW(job.edit, EM_STREAMIN, SF_RTF, reinterpret_cast<LPARAM>(&stream));
+    if (stream.dwError) throw std::runtime_error("Native Markdown rendering failed.");
+    GETTEXTLENGTHEX lengthQuery{GTL_NUMCHARS | GTL_PRECISE, 1200};
+    const long length = static_cast<long>(SendMessageW(job.edit, EM_GETTEXTLENGTHEX, reinterpret_cast<WPARAM>(&lengthQuery), 0));
+
+    const auto name = tab->path.filename().wstring();
+    DOCINFOW info{};
+    info.cbSize = sizeof(info);
+    info.lpszDocName = name.c_str();
+    if (StartDocW(printer, &info) <= 0) throw std::runtime_error("The printer did not start the document.");
+    const HFONT footerFont = CreateFontW(-MulDiv(9, dpiY, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    FORMATRANGE range{};
+    range.hdc = range.hdcTarget = printer;
+    range.rcPage = {0, 0, printableWidth, printableHeight};
+    range.chrg = {0, -1};
+    bool failed = false;
+    for (int page = 1; range.chrg.cpMin < length; ++page) {
+      if (StartPage(printer) <= 0) { failed = true; break; }
+      range.rc = body;
+      const long next = static_cast<long>(SendMessageW(job.edit, EM_FORMATRANGE, TRUE, reinterpret_cast<LPARAM>(&range)));
+      const int saved = SaveDC(printer);
+      SetMapMode(printer, MM_TEXT);
+      SelectObject(printer, footerFont);
+      SetTextColor(printer, RGB(110, 110, 110));
+      SetBkMode(printer, TRANSPARENT);
+      const auto footer = name + L"  \u2014  page " + std::to_wstring(page);
+      const int footerTop = MulDiv(body.bottom + 240, dpiY, 1440);
+      RECT footerRect{MulDiv(body.left, dpiX, 1440), footerTop, MulDiv(body.right, dpiX, 1440), footerTop + MulDiv(400, dpiY, 1440)};
+      DrawTextW(printer, footer.c_str(), -1, &footerRect, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
+      RestoreDC(printer, saved);
+      if (EndPage(printer) <= 0) { failed = true; break; }
+      if (next <= range.chrg.cpMin) break;   // nothing fitted: stop rather than loop forever
+      range.chrg.cpMin = next;
+    }
+    SendMessageW(job.edit, EM_FORMATRANGE, FALSE, 0);
+    DeleteObject(footerFont);
+    if (failed) {
+      AbortDoc(printer);
+      throw std::runtime_error("Printing failed.");
+    }
+    EndDoc(printer);
+  }
+
   // Shows the current tab, reading the file only when it is new or has
   // changed on disk, and re-rendering when the reader width has changed.
   void LoadCurrent(bool reload = false) {
@@ -856,7 +1386,7 @@ public:
         const auto sizeAfter = error ? size : std::filesystem::file_size(tab->path, error);
         if (error || modifiedAfter != modified || sizeAfter != size)
           throw std::runtime_error("The file changed while it was being read.");
-        auto document = winmdv::RenderMarkdown(source, TextWidthTwips(), colors->theme);
+        auto document = winmdv::RenderMarkdown(source, TextWidthTwips(), colors->theme, textScale, Pictures(*tab));
         tab->source = std::move(source);
         tab->document = std::move(document);
         tab->encoding = encoding;
@@ -864,9 +1394,11 @@ public:
         tab->size = size;
         tab->loaded = true;
         tab->renderWidth = TextWidthTwips();
-      } else if (tab->renderWidth != TextWidthTwips()) {
-        tab->document = winmdv::RenderMarkdown(tab->source, TextWidthTwips(), colors->theme);
+        tab->renderScale = textScale;
+      } else if (tab->renderWidth != TextWidthTwips() || tab->renderScale != textScale) {
+        tab->document = winmdv::RenderMarkdown(tab->source, TextWidthTwips(), colors->theme, textScale, Pictures(*tab));
         tab->renderWidth = TextWidthTwips();
+        tab->renderScale = textScale;
       }
       if (GetFocus() != search && GetFocus() != splitter) SetFocus(reader);
       StreamDocument(*tab);
@@ -899,8 +1431,8 @@ public:
   // `level` is the tree depth, which sets the indent.
   std::wstring FitLabel(const std::wstring& label, unsigned level) const {
     const HDC dc = GetDC(tree);
-    const HGDIOBJ old = SelectObject(dc, font);
-    const int available = std::max(Px(24), actualSidebar - Px(42 + static_cast<int>(level) * 14));
+    const HGDIOBJ old = SelectObject(dc, tocFont);
+    const int available = std::max(Px(24), actualSidebar - Px(28) - static_cast<int>(level + 1) * ScaledPx(14));
     const auto fits = [&](const std::wstring& value) {
       SIZE size{};
       GetTextExtentPoint32W(dc, value.c_str(), static_cast<int>(value.size()), &size);
@@ -1121,16 +1653,104 @@ public:
     WarnRefused();
   }
 
+  // Where the user is reading: the selection (a click or a find result)
+  // when it is on screen, otherwise the first character shown.
+  long ReadingPosition() {
+    RECT text{};
+    SendMessageW(reader, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&text));
+    POINTL corner{text.left, text.top};
+    const auto top = static_cast<long>(SendMessageW(reader, EM_CHARFROMPOS, 0, reinterpret_cast<LPARAM>(&corner)));
+    corner = {text.right - 1, text.bottom - 1};
+    const auto bottom = static_cast<long>(SendMessageW(reader, EM_CHARFROMPOS, 0, reinterpret_cast<LPARAM>(&corner)));
+    CHARRANGE selection{};
+    SendMessageW(reader, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+    return selection.cpMin >= top && selection.cpMin <= bottom ? selection.cpMin : top;
+  }
+
+  // The visible text at reader `position`, to find the same place in
+  // Notepad's formatted view: from the first letter or digit on (bullets
+  // and numbers are drawn differently), to the end of the line or at most
+  // 40 characters.
+  static std::wstring SnippetAt(const std::wstring& text, size_t& position) {
+    const auto stops = [](wchar_t c) { return c < 0x20 || c >= 0xfff0; };   // breaks, table marks, pictures
+    for (size_t skipped = 0; position < text.size() && !std::iswalnum(text[position]) && skipped < 200; ++skipped) ++position;
+    size_t end = position;
+    while (end < text.size() && end - position < 40 && !stops(text[end])) ++end;
+    while (end > position && std::iswspace(text[end - 1])) --end;
+    return text.substr(std::min(position, text.size()), end - std::min(position, end));
+  }
+
+  // Opens the file in Notepad, or the default editor when there is no
+  // Notepad, at the place being read. Failures are reported, not swallowed.
   void ExternalEdit() {
     const auto* tab = Current();
     if (!tab) return;
-    const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"edit", tab->path.c_str(),
-      nullptr, tab->path.parent_path().c_str(), SW_SHOWNORMAL));
-    // Most machines have no "edit" verb for .md, so fall back to Notepad.
-    if (result <= 32) {
-      const auto arguments = L"\"" + tab->path.wstring() + L"\"";
-      ShellExecuteW(window, L"open", L"notepad.exe", arguments.c_str(), nullptr, SW_SHOWNORMAL);
+    if (editors.empty() || !IsFile(editors.front().program)) editors = FindEditors();
+    winmdv::SourcePlace place;
+    NotepadTarget target;
+    if (tab->loaded) {
+      const auto& text = tab->document.text;
+      // A blank line at the top is the gap before the next block; that
+      // block is what the user is about to read.
+      long reading = ReadingPosition();
+      while (reading >= 0 && static_cast<size_t>(reading) < text.size() && std::iswspace(text[static_cast<size_t>(reading)])) ++reading;
+      place = winmdv::LocateSource(tab->source, winmdv::SourceOffset(tab->document, tab->source, reading));
+      size_t start = static_cast<size_t>(std::max(0L, reading));
+      target.snippet = SnippetAt(text, start);
+      target.occurrence = CountBefore(text, target.snippet, start);
+      const auto& headings = tab->document.headings;
+      const auto above = std::find_if(headings.rbegin(), headings.rend(),
+        [&](const winmdv::Heading& heading) { return heading.position <= reading; });
+      if (above != headings.rend()) {
+        target.heading = above->title;
+        target.headingOccurrence = CountBefore(text, above->title, static_cast<size_t>(above->position));
+      }
+      target.name = tab->path.filename().wstring();
+      target.place = place;
+      target.end = winmdv::LocateSource(tab->source, tab->source.size());
+      RECT shown{};
+      SendMessageW(reader, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&shown));
+      POINTL at{};
+      SendMessageW(reader, EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&at), reading);
+      if (shown.bottom > shown.top)
+        target.height = std::clamp(static_cast<double>(at.y - shown.top) / (shown.bottom - shown.top), 0.0, 1.0);
     }
+    // The editor, or the Notepad already running that the new one hands
+    // the file to, may come to the front.
+    AllowSetForegroundWindow(ASFW_ANY);
+    DWORD failure = 0;
+    const Editor* failed = nullptr;
+    const auto folder = tab->path.parent_path().wstring();
+    for (const auto& editor : editors) {
+      const auto arguments = EditorArguments(editor.kind, tab->path, place);
+      SHELLEXECUTEINFOW run{sizeof(run)};
+      run.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+      run.hwnd = window;
+      run.lpVerb = L"open";
+      run.lpFile = editor.program.c_str();
+      run.lpParameters = arguments.c_str();
+      run.lpDirectory = folder.c_str();
+      run.nShow = SW_SHOWNORMAL;
+      if (ShellExecuteExW(&run)) {
+        if (editor.kind == Editor::Kind::Notepad && tab->loaded) PlaceNotepadCaret(std::move(target));
+        return;
+      }
+      // The first choice's error is the one worth reporting.
+      if (!failed) {
+        failed = &editor;
+        failure = GetLastError();
+      }
+    }
+    // No editor found, or none would start: let the user pick one.
+    const auto file = tab->path.wstring();
+    OPENASINFO choose{file.c_str(), nullptr, OAIF_EXEC};
+    const HRESULT chosen = SHOpenWithDialog(window, &choose);
+    if (SUCCEEDED(chosen) || chosen == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
+    const auto message = (!failed
+      ? std::wstring(L"No text editor was found: Notepad is not installed and no program is set to edit .md or .txt files.")
+      : L"Cannot start " + failed->program.wstring() + L"." + SystemMessage(failure)) +
+      L"\n\nOpen the file in an editor of your choice:\n" + file;
+    MessageBoxW(window, message.c_str(), L"Edit externally", MB_OK | MB_ICONWARNING);
   }
 
   // A document can come from anywhere, so a link is never handed to the shell
@@ -1179,7 +1799,8 @@ public:
       WarnRefused();
       if (opened && fragment != std::wstring::npos) OpenLink(target.substr(fragment));
     } else if (extension == L".png" || extension == L".jpg" || extension == L".jpeg" ||
-      extension == L".gif" || extension == L".webp") {
+      extension == L".gif" || extension == L".webp" || extension == L".bmp" ||
+      extension == L".tif" || extension == L".tiff" || extension == L".ico") {
       ShellExecuteW(window, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
   }
@@ -1238,6 +1859,7 @@ public:
       case FindNextCommand: Find(false); break;
       case FindPreviousCommand: Find(true); break;
       case EditCommand: ExternalEdit(); break;
+      case PrintCommand: Print(); break;
       case AboutCommand: {
         const auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_ABOUTBOX),
           window, AboutProcedure, reinterpret_cast<LPARAM>(this));
@@ -1252,8 +1874,80 @@ public:
         Save();
         break;
       case ThemeCommand: ToggleTheme(); break;
+      case SmallerCommand: SetTextScale(shownScale - ScaleStep); break;
+      case LargerCommand: SetTextScale(shownScale + ScaleStep); break;
+      case ResetScaleCommand: SetTextScale(100); break;
+      case CopyNameCommand:
+      case CopyPathCommand:
+      case RevealCommand:
+      case ReloadTabCommand:
+      case CloseTabCommand: TabCommand(command); break;
       default: break;
     }
+  }
+
+  // The menu of a right-clicked tab, at `point` in client coordinates. Its
+  // command comes back through WM_COMMAND and acts on `menuTab`.
+  void TabMenu(int index, POINT point) {
+    if (index < 0 || index >= static_cast<int>(tabs.size())) return;
+    menuTab = index;
+    const HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, CopyNameCommand, L"Copy File &Name");
+    AppendMenuW(menu, MF_STRING, CopyPathCommand, L"Copy Full &Path");
+    AppendMenuW(menu, MF_STRING, RevealCommand, L"Show in &Folder");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, ReloadTabCommand, L"&Reload");
+    AppendMenuW(menu, MF_STRING, CloseTabCommand, L"&Close");
+    ClientToScreen(window, &point);
+    // The window must be in the foreground, or the menu does not close when
+    // the user clicks elsewhere.
+    SetForegroundWindow(window);
+    TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, point.x, point.y, 0, window, nullptr);
+    DestroyMenu(menu);
+  }
+
+  void TabCommand(int command) {
+    if (menuTab < 0 || menuTab >= static_cast<int>(tabs.size())) return;
+    const auto path = tabs[menuTab].path;
+    switch (command) {
+      case CopyNameCommand:
+      case CopyPathCommand: {
+        const auto text = command == CopyNameCommand ? path.filename().wstring() : path.wstring();
+        status = CopyText(text) ? L"Copied: " + text : L"Cannot copy to the clipboard.";
+        InvalidateRect(window, nullptr, FALSE);
+        break;
+      }
+      case RevealCommand: {
+        // Explorer opens the folder with the file selected.
+        const std::wstring arguments = L"/select,\"" + path.wstring() + L"\"";
+        ShellExecuteW(window, nullptr, L"explorer.exe", arguments.c_str(), nullptr, SW_SHOWNORMAL);
+        break;
+      }
+      case ReloadTabCommand:
+        if (menuTab != active) SwitchTab(menuTab);
+        Command(ReloadCommand);
+        break;
+      case CloseTabCommand: CloseTab(menuTab); break;
+      default: break;
+    }
+  }
+
+  bool CopyText(const std::wstring& text) {
+    if (!OpenClipboard(window)) return false;
+    bool copied = false;
+    EmptyClipboard();
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    if (const HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+      if (void* target = GlobalLock(memory)) {
+        memcpy(target, text.c_str(), bytes);
+        GlobalUnlock(memory);
+        copied = SetClipboardData(CF_UNICODETEXT, memory) != nullptr;
+      }
+      if (!copied) GlobalFree(memory);
+    }
+    CloseClipboard();
+    return copied;
   }
 
   // Called from the message loop before dispatch, so the shortcuts work
@@ -1267,22 +1961,17 @@ public:
       if (key == 'O') Command(OpenCommand);
       else if (key == 'F') Command(FindCommand);
       else if (key == 'E') Command(EditCommand);
+      else if (key == 'P') Command(PrintCommand);
       else if (key == 'R') Command(ReloadCommand);
       else if (key == 'B') Command(TocCommand);
       else if (key == 'T') Command(ThemeCommand);
       else if (key == 'W') CloseTab(active);
       else if (key == VK_TAB && !tabs.empty()) SwitchTab((active + (shift ? -1 : 1) + static_cast<int>(tabs.size())) % static_cast<int>(tabs.size()));
       else if (key >= '1' && key <= '9') SwitchTab(static_cast<int>(key - '1'));
-      else if (key == VK_OEM_PLUS || key == VK_ADD || key == VK_OEM_MINUS || key == VK_SUBTRACT || key == '0') {
-        int numerator = 0;
-        int denominator = 0;
-        SendMessageW(reader, EM_GETZOOM, reinterpret_cast<WPARAM>(&numerator), reinterpret_cast<LPARAM>(&denominator));
-        if (!numerator || !denominator) { numerator = 100; denominator = 100; }
-        int percent = MulDiv(numerator, 100, denominator);
-        percent += (key == VK_OEM_MINUS || key == VK_SUBTRACT) ? -10 : 10;
-        if (key == '0') percent = 100;
-        SendMessageW(reader, EM_SETZOOM, std::clamp(percent, 50, 250), 100);   // percent of normal
-      } else return false;
+      else if (key == VK_OEM_PLUS || key == VK_ADD) SetTextScale(shownScale + ScaleStep);
+      else if (key == VK_OEM_MINUS || key == VK_SUBTRACT) SetTextScale(shownScale - ScaleStep);
+      else if (key == '0' || key == VK_NUMPAD0) SetTextScale(100);
+      else return false;
       return true;
     }
     if (key == VK_F3) { Find(shift); return true; }
@@ -1331,6 +2020,85 @@ public:
     tipCount = rects.size();
   }
 
+  // The text size control at the right of the status line: a small "A"
+  // (smaller), the slider, a large "A" (larger) and the percentage, which
+  // resets to 100 %. Widths are 96 dpi pixels.
+  void PaintScaleControl(HDC dc, int top, const RECT& client) {
+    const int bottom = static_cast<int>(client.bottom);
+    const int middle = (top + bottom) / 2;
+    int right = static_cast<int>(client.right) - Px(12);
+    const RECT percent{right - Px(42), top, right, bottom};
+    right = percent.left - Px(6);
+    const RECT larger{right - Px(20), top, right, bottom};
+    right = larger.left - Px(8);
+    const RECT track{right - Px(120), top, right, bottom};
+    right = track.left - Px(8);
+    const RECT smaller{right - Px(16), top, right, bottom};
+    scaleTrack = track;
+    scaleArea = {smaller.left, top, percent.right, bottom};
+
+    const int width = track.right - track.left;
+    const auto at = [&](int scale) {
+      return static_cast<int>(track.left) + MulDiv(scale - winmdv::MinTextScale, width,
+        winmdv::MaxTextScale - winmdv::MinTextScale);
+    };
+    const int thumb = at(shownScale);
+    Fill(dc, {track.left, middle - Px(1), track.right, middle + Px(1)}, colors->surface);
+    Fill(dc, {track.left, middle - Px(1), thumb, middle + Px(1)}, colors->accent);
+    const int normal = at(100);
+    Fill(dc, {normal, middle + Px(4), normal + std::max(1, Px(1)), middle + Px(8)}, colors->muted);
+    Fill(dc, {thumb - Px(3), middle - Px(7), thumb + Px(3), middle + Px(7)},
+      draggingScale ? colors->accent : colors->foreground);
+
+    Text(dc, L"A", smaller, Hot(SmallerCommand) ? colors->accent : colors->muted, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    const auto previous = SelectObject(dc, largeLetterFont);
+    Text(dc, L"A", larger, Hot(LargerCommand) ? colors->accent : colors->muted, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    SelectObject(dc, previous);
+    Text(dc, std::to_wstring(shownScale) + L"%", percent,
+      Hot(ResetScaleCommand) ? colors->accent : shownScale == 100 ? colors->muted : colors->foreground,
+      DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+
+    hits.push_back({smaller, SmallerCommand});
+    hits.push_back({larger, LargerCommand});
+    hits.push_back({percent, ResetScaleCommand});
+    // The thumb is narrow; the track takes presses a little beyond its ends.
+    hits.push_back({{track.left - Px(6), top, track.right + Px(6), bottom}, ScaleTrackCommand});
+
+    TTTOOLINFOW tool{};
+    tool.cbSize = sizeof(tool);
+    tool.hwnd = window;
+    tool.uId = TextScaleTip;
+    tool.rect = scaleArea;
+    SendMessageW(tips, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&tool));
+  }
+
+  // Commands that need an open file; without one they are drawn muted and
+  // never highlighted.
+  bool Available(int command) const {
+    return active >= 0 || (command != EditCommand && command != ReloadCommand && command != PrintCommand);
+  }
+
+  // Tracks the painted control under the mouse and repaints when it changes.
+  void Hover(POINT point) {
+    int command = 0;
+    int tab = -1;
+    const auto hit = std::find_if(hits.begin(), hits.end(), [&](const Hit& candidate) { return PtInRect(&candidate.rect, point); });
+    if (hit != hits.end() && (hit->command < 0 || Available(hit->command))) {
+      command = hit->command;
+      tab = hit->tab;
+    }
+    if (!trackingMouse) {
+      TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, window, 0};
+      trackingMouse = TrackMouseEvent(&track) != FALSE;
+    }
+    if (command == hotCommand && tab == hotTab) return;
+    hotCommand = command;
+    hotTab = tab;
+    InvalidateRect(window, nullptr, FALSE);
+  }
+
+  bool Hot(int command) const { return hotCommand == command && command != 0; }
+
   // Paints the tab strip, toolbar, find bar labels, sidebar heading and status
   // line into a back buffer and copies it out in one go, so nothing flickers.
   // The child windows paint themselves.
@@ -1358,11 +2126,15 @@ public:
       const int x = Px(8) + (i % static_cast<int>(TabsPerRow)) * (width + Px(2));
       const int y = (i / static_cast<int>(TabsPerRow)) * Px(TabRowHeight);
       const RECT rect{x, y + Px(3), x + width, y + Px(TabRowHeight)};
-      Fill(dc, rect, i == active ? colors->surface : colors->sidebar);
+      const bool hotTabHere = hotTab == i;
+      Fill(dc, rect, i == active ? colors->surface : hotTabHere ? Mix(colors->sidebar, colors->surface, 70) : colors->sidebar);
       Text(dc, tabs[i].path.filename().wstring(), {x + Px(10), y + Px(3), x + width - close, y + Px(37)},
-        i == active ? colors->foreground : colors->muted);
+        i == active || hotTabHere ? colors->foreground : colors->muted);
       if (i == active) Fill(dc, {x, y + Px(36), x + width, y + Px(TabRowHeight)}, colors->accent);
-      Text(dc, L"\u00d7", {x + width - close, y + Px(3), x + width - Px(2), y + Px(37)}, colors->muted, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+      const RECT closeRect{x + width - close, y + Px(3), x + width - Px(2), y + Px(37)};
+      if (hotTabHere && hotCommand == -2) Fill(dc, closeRect, Mix(colors->surface, colors->accent, 25));
+      Text(dc, L"\u00d7", closeRect, hotTabHere && hotCommand == -2 ? colors->foreground : colors->muted,
+        DT_CENTER | DT_SINGLELINE | DT_VCENTER);
       hits.push_back({{x + width - close, y + Px(3), x + width, y + Px(TabRowHeight)}, -2, i});
       hits.push_back({rect, -1, i});
       tipRects.push_back(rect);
@@ -1374,20 +2146,29 @@ public:
       const auto command = button.command;
       const wchar_t* label = command == OpenCommand ? L"Open" : command == FindCommand ? L"Find" :
         command == EditCommand ? L"Edit externally" : command == ReloadCommand ? L"Reload" :
+        command == PrintCommand ? L"Print" :
         command == TocCommand ? L"Contents" : command == ThemeCommand ? colors->name : L"About";
       const int buttonWidth = Px(button.width);
       RECT rect{x, strip + Px(5), x + buttonWidth, strip + Px(35)};
-      Fill(dc, rect, colors->surface);
-      Text(dc, label, rect, command == TocCommand && tocVisible ? colors->accent : colors->foreground,
+      // The mouse lights a button up and underlines it in the accent colour;
+      // a button that needs an open file is muted while none is open.
+      const bool available = Available(command);
+      const bool hot = available && Hot(command);
+      Fill(dc, rect, hot ? Mix(colors->surface, colors->accent, colors->dark ? 22 : 18) : colors->surface);
+      if (hot) Fill(dc, {rect.left, rect.bottom - Px(2), rect.right, rect.bottom}, colors->accent);
+      Text(dc, label, rect, !available ? colors->muted : command == TocCommand && tocVisible ? colors->accent : colors->foreground,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER);
       hits.push_back({rect, command});
       x += buttonWidth + Px(7);
     }
     if (findVisible) {
       const int right = static_cast<int>(client.right);
-      Text(dc, L"Previous", {right - Px(215), strip + Px(42), right - Px(130), strip + Px(74)}, colors->foreground);
-      Text(dc, L"Next", {right - Px(125), strip + Px(42), right - Px(65), strip + Px(74)}, colors->foreground);
-      Text(dc, L"Close", {right - Px(60), strip + Px(42), right - Px(8), strip + Px(74)}, colors->muted);
+      Text(dc, L"Previous", {right - Px(215), strip + Px(42), right - Px(130), strip + Px(74)},
+        Hot(FindPreviousCommand) ? colors->accent : colors->foreground);
+      Text(dc, L"Next", {right - Px(125), strip + Px(42), right - Px(65), strip + Px(74)},
+        Hot(FindNextCommand) ? colors->accent : colors->foreground);
+      Text(dc, L"Close", {right - Px(60), strip + Px(42), right - Px(8), strip + Px(74)},
+        Hot(HideFindCommand) ? colors->accent : colors->muted);
       hits.push_back({{right - Px(220), strip + Px(42), right - Px(130), strip + Px(76)}, FindPreviousCommand});
       hits.push_back({{right - Px(130), strip + Px(42), right - Px(65), strip + Px(76)}, FindNextCommand});
       hits.push_back({{right - Px(65), strip + Px(42), right - Px(5), strip + Px(76)}, HideFindCommand});
@@ -1401,7 +2182,8 @@ public:
     }
     SelectObject(dc, smallFont);
     Fill(dc, {0, bottom, client.right, client.bottom}, colors->sidebar);
-    Text(dc, status, {Px(12), bottom, client.right - Px(12), client.bottom}, colors->muted);
+    PaintScaleControl(dc, bottom, client);
+    Text(dc, status, {Px(12), bottom, scaleArea.left - Px(16), client.bottom}, colors->muted);
     BitBlt(target, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, oldFont);
     SelectObject(dc, oldBitmap);
@@ -1416,7 +2198,12 @@ public:
     if (header->hwndFrom == tips && header->code == TTN_GETDISPINFOW) {
       auto* info = reinterpret_cast<NMTTDISPINFOW*>(header);
       const auto index = static_cast<size_t>(header->idFrom) - 1;
-      tipText = index < tabs.size() ? tabs[index].path.wstring() : std::wstring{};
+      if (header->idFrom == TextScaleTip) {
+        tipText = L"Text size of the document and contents\n"
+          L"Ctrl+Plus / Ctrl+Minus or Ctrl+wheel; click the percentage for 100%";
+        // Lets the tooltip break the text at the \n.
+        SendMessageW(tips, TTM_SETMAXTIPWIDTH, 0, Px(420));
+      } else tipText = index < tabs.size() ? tabs[index].path.wstring() : std::wstring{};
       info->lpszText = tipText.data();
       info->hinst = nullptr;
       return;
@@ -1517,6 +2304,12 @@ public:
   static LRESULT CALLBACK ReaderProcedure(HWND control, UINT message, WPARAM wParam, LPARAM lParam,
     UINT_PTR, DWORD_PTR data) {
     auto& app = *reinterpret_cast<App*>(data);
+    // Ctrl+wheel would otherwise zoom RichEdit alone, leaving the sidebar
+    // and the text size control behind.
+    if (message == WM_MOUSEWHEEL && (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL)) {
+      app.WheelScale(GET_WHEEL_DELTA_WPARAM(wParam));
+      return 0;
+    }
     const auto result = DefSubclassProc(control, message, wParam, lParam);
     if (message == WM_MOUSEWHEEL || message == WM_VSCROLL || message == WM_KEYUP) {
       PostMessageW(app.window, ScrollMessage, 0, 0);
@@ -1625,6 +2418,7 @@ public:
             KillTimer(handle, ReflowTimer);
             if (app->Current()) { app->CaptureScroll(); app->LoadCurrent(); }
           } else if (wParam == SmokeTimer) app->Smoke();
+          else if (wParam == ScaleTimer) app->SetTextScale(app->shownScale);
           return 0;
         case ScrollMessage: app->FollowScroll(); return 0;
         case OpenMessage: app->OpenIncoming(); return 0;
@@ -1650,10 +2444,19 @@ public:
             app->pressedTab = hit->tab;
             app->pressedAt = point;
             SetCapture(handle);
+          } else if (hit != app->hits.end() && hit->command == ScaleTrackCommand) {
+            app->draggingScale = true;
+            SetCapture(handle);
+            app->DragScale(point.x);
           }
           return 0;
         }
         case WM_MOUSEMOVE: {
+          if (app->draggingScale) {
+            app->DragScale(GET_X_LPARAM(lParam));
+            return 0;
+          }
+          if (!app->draggingTab) app->Hover({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
           if (app->pressedTab < 0 || !(wParam & MK_LBUTTON)) return 0;
           const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
           if (!app->draggingTab) {
@@ -1666,12 +2469,51 @@ public:
           if (target >= 0) app->pressedTab = target;
           return 0;
         }
+        case WM_MOUSELEAVE:
+          app->trackingMouse = false;
+          if (app->hotCommand || app->hotTab >= 0) {
+            app->hotCommand = 0;
+            app->hotTab = -1;
+            InvalidateRect(handle, nullptr, FALSE);
+          }
+          return 0;
+        case WM_SETCURSOR:
+          // A hand over painted buttons and links, as over a web link.
+          if (reinterpret_cast<HWND>(wParam) == handle && LOWORD(lParam) == HTCLIENT &&
+            app->hotCommand > 0 && app->hotCommand != ScaleTrackCommand) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+          }
+          break;
         case WM_CAPTURECHANGED:
           app->pressedTab = -1;
           app->draggingTab = false;
+          // Released, or capture taken away: apply where the slider was left.
+          if (app->draggingScale) {
+            app->draggingScale = false;
+            app->SetTextScale(app->shownScale);
+          }
           return 0;
+        case WM_MOUSEWHEEL: {
+          // The reader and the sidebar take the wheel themselves; this is the
+          // wheel over the painted chrome. Over the text size control, or
+          // with Ctrl anywhere, it changes the text size.
+          POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+          ScreenToClient(handle, &point);
+          if ((GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) || PtInRect(&app->scaleArea, point))
+            app->WheelScale(GET_WHEEL_DELTA_WPARAM(wParam));
+          return 0;
+        }
         case WM_LBUTTONUP: {
           const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+          if (app->draggingScale) {
+            // Applied here as well as in WM_CAPTURECHANGED, which does not
+            // come when the capture was never granted.
+            app->draggingScale = false;
+            ReleaseCapture();
+            app->SetTextScale(app->shownScale);
+            return 0;
+          }
           const bool dropped = app->draggingTab;
           if (app->pressedTab >= 0) ReleaseCapture();
           // A drag only reorders; the tab under the mouse is not selected.
@@ -1694,6 +2536,17 @@ public:
           const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
           for (const auto& hit : app->hits) {
             if (hit.tab >= 0 && PtInRect(&hit.rect, point)) { app->CloseTab(hit.tab); break; }
+          }
+          return 0;
+        }
+        case WM_RBUTTONUP: {
+          const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+          for (const auto& hit : app->hits) {
+            if (hit.tab >= 0 && PtInRect(&hit.rect, point)) {
+              const int tab = hit.tab;   // the menu repaints, and painting rebuilds hits
+              app->TabMenu(tab, point);
+              break;
+            }
           }
           return 0;
         }
@@ -1730,7 +2583,7 @@ public:
           }
           PostMessageW(handle, OpenMessage, 0, 0);
           ShowWindow(handle, IsIconic(handle) ? SW_RESTORE : SW_SHOW);
-          SetForegroundWindow(handle);
+          BringToFront(handle);
           return TRUE;
         }
         case WM_CLOSE: app->Save(); DestroyWindow(handle); return 0;
@@ -1800,11 +2653,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         std::wstring paths;
         for (const auto& path : app.options.paths) paths += std::filesystem::absolute(path).wstring() + L"\n";
         COPYDATASTRUCT copy{1, static_cast<DWORD>((paths.size() + 1) * sizeof(wchar_t)), paths.data()};
+        // Explorer gave this launch the right to take the foreground; the
+        // running copy is a background process, so without passing the right
+        // on its SetForegroundWindow only flashes the taskbar button.
+        DWORD existingProcess = 0;
+        if (existing && GetWindowThreadProcessId(existing, &existingProcess)) AllowSetForegroundWindow(existingProcess);
         DWORD_PTR received = 0;
         const auto sent = existing ? SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&copy),
           SMTO_ABORTIFHUNG, 5000, &received) : 0;
         if (!sent || !received)
           MessageBoxW(nullptr, L"WinMDV is already running but is not responding.", L"WinMDV", MB_OK | MB_ICONWARNING);
+        else
+          SetForegroundWindow(existing);
         if (instanceLock) CloseHandle(instanceLock);
         FreeLibrary(richEdit);
         if (SUCCEEDED(com)) OleUninitialize();

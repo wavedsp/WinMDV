@@ -19,6 +19,8 @@
  ************************************************************************/
 
 #include "document.h"
+#include "emoji.h"
+#include "highlight.h"
 
 #include <windows.h>
 #include <md4c.h>
@@ -236,31 +238,55 @@ class Renderer {
 public:
   Document document;
   int width;                    // text width, twips
+  int scale;                    // text size, percent of normal
+  const PictureSource& pictures;
   bool paragraph = false;
   bool code = false;
   bool cell = false;
   bool tableHeader = false;
+  bool hideText = false;        // inside an image drawn as a picture: its alt text is not shown
   unsigned columns = 0;
   unsigned quoteDepth = 0;
+  std::wstring pending;         // ordinary text not yet written, so a :shortcode: split
+                                // across MD4C callbacks is still seen whole
+  std::wstring codeText;        // the current code block, coloured when it ends
+  std::wstring codeLanguage;
   std::vector<List> lists;
   std::wstring prefix;          // bullet or number waiting for the item's first paragraph
   std::vector<size_t> openLinks;
+  enum class Image { Link, Picture, Silent };
+  std::vector<Image> images;    // open image spans, innermost last
   std::map<std::wstring, unsigned> slugs;   // every slug handed out, with its repeat count
-  // RichEdit drops the last cell's tab from each table row, so its text runs
-  // one character behind ours per row. Counting them predicts where each
-  // heading and link really lands.
-  long droppedTabs = 0;
   // Headings cannot nest and nothing else is added to `headings` while one is
   // open, so the pointer stays valid until LeaveBlock clears it.
   Heading* heading = nullptr;
+  std::string_view source;      // the whole Markdown, for SourceMark offsets
 
+  // Notes that reader text from here on comes from `text` in the source.
+  // Pointers MD4C makes up itself (line breaks, entities it decoded) are not
+  // in the source and are skipped.
+  void Mark(long position, const char* text) {
+    if (text < source.data() || text >= source.data() + source.size()) return;
+    const auto offset = static_cast<size_t>(text - source.data());
+    auto& marks = document.sources;
+    if (!marks.empty()) {
+      position = std::max(position, marks.back().position);
+      if (offset <= marks.back().offset) return;
+      if (position == marks.back().position) { marks.back().offset = offset; return; }
+    }
+    marks.push_back({position, offset});
+  }
   // Colour table, 1 based as RTF numbers it. The palettes are MarkText's
   // Ayu Dark and Ayu Light themes:
   //    1 body text      2 page        3 strong        4 link, H2
   //    5 code fill      6 code text   7 H1 orange     8 H3 green
   //    9 H4 blue       10 H5         11 H6           12 quote text
   //   13 rules, borders              14 emphasis
-  Renderer(int widthTwips, Theme theme) : width(std::clamp(widthTwips, 2400, 30000)) {
+  // and for code: 15 keyword  16 string  17 comment  18 number
+  //               19 function 20 type
+  Renderer(int widthTwips, Theme theme, int scalePercent, const PictureSource& source)
+    : width(std::clamp(widthTwips, 2400, 30000)), scale(std::clamp(scalePercent, MinTextScale, MaxTextScale)),
+      pictures(source) {
     const char* colors = theme == Theme::AyuLight
       ? "{\\colortbl;\\red87\\green95\\blue102;\\red250\\green250\\blue250;"
         "\\red87\\green95\\blue102;\\red57\\green158\\blue230;"
@@ -268,22 +294,32 @@ public:
         "\\red250\\green141\\blue62;\\red134\\green179\\blue0;"
         "\\red85\\green180\\blue212;\\red163\\green122\\blue204;"
         "\\red240\\green113\\blue113;\\red152\\green157\\blue161;"
-        "\\red219\\green219\\blue219;\\red230\\green186\\blue126;}"
+        "\\red219\\green219\\blue219;\\red230\\green186\\blue126;"
+        "\\red250\\green141\\blue62;\\red118\\green160\\blue0;\\red135\\green140\\blue145;"
+        "\\red163\\green122\\blue204;\\red219\\green140\\blue40;\\red57\\green158\\blue230;}"
       : "{\\colortbl;\\red179\\green177\\blue173;\\red10\\green14\\blue20;"
         "\\red230\\green225\\blue207;\\red57\\green186\\blue230;"
         "\\red19\\green23\\blue33;\\red191\\green189\\blue182;"
         "\\red255\\green143\\blue64;\\red194\\green217\\blue76;"
         "\\red89\\green194\\blue255;\\red242\\green150\\blue104;"
         "\\red240\\green113\\blue120;\\red98\\green106\\blue115;"
-        "\\red38\\green49\\blue60;\\red255\\green180\\blue84;}";
+        "\\red38\\green49\\blue60;\\red255\\green180\\blue84;"
+        "\\red255\\green143\\blue64;\\red170\\green217\\blue76;\\red125\\green133\\blue143;"
+        "\\red210\\green166\\blue255;\\red255\\green180\\blue84;\\red89\\green194\\blue255;}";
     document.rtf = std::string("{\\rtf1\\ansi\\ansicpg1252\\deff0\\uc1"
       "{\\fonttbl{\\f0 Segoe UI;}{\\f1 Consolas;}}") + colors +
-      "\\viewkind4\\deftab400\\paperw" + std::to_string(width) +
-      "\\margl0\\margr0\\f0\\fs24\\cf1 ";
+      "\\viewkind4" + Scaled("deftab", 400) + "\\paperw" + std::to_string(width) +
+      "\\margl0\\margr0\\f0" + Scaled("fs", 24) + "\\cf1 ";
+  }
+
+  // An RTF control word with a size at 100 % (half points for \fs, twips
+  // otherwise), scaled to the chosen text size. Widths that follow the
+  // window, and border weights, are not scaled.
+  std::string Scaled(const char* word, int value) const {
+    return std::string("\\") + word + std::to_string((value * scale + 50) / 100);
   }
 
   long Position() const { return static_cast<long>(document.text.size()); }
-  long NativePosition() const { return Position() - droppedTabs; }
 
   void EndParagraph() {
     if (!paragraph) return;
@@ -296,12 +332,12 @@ public:
     EndParagraph();
     // \sa space after and \sl line spacing are twips; 340 is about 1.4 lines
     // of 12 pt text.
-    document.rtf += "\\pard\\plain\\f0\\fs24\\cf1\\sa150\\sl340\\slmult0";
+    document.rtf += "\\pard\\plain\\f0" + Scaled("fs", 24) + "\\cf1" + Scaled("sa", 150) + Scaled("sl", 340) + "\\slmult0";
     const int indent = static_cast<int>(lists.size()) * 320 + static_cast<int>(quoteDepth) * 280;
-    if (indent) document.rtf += "\\li" + std::to_string(indent);
-    if (quoteDepth) document.rtf += "\\cf12\\brdrl\\brdrs\\brdrw18\\brdrcf13\\brsp100";
+    if (indent) document.rtf += Scaled("li", indent);
+    if (quoteDepth) document.rtf += "\\cf12\\brdrl\\brdrs\\brdrw18\\brdrcf13" + Scaled("brsp", 100);
     // Hanging indent, so a wrapped list item lines up after its bullet.
-    if (!prefix.empty()) document.rtf += "\\fi-240\\tx" + std::to_string(indent);
+    if (!prefix.empty()) document.rtf += Scaled("fi", -240) + Scaled("tx", indent);
     document.rtf += style + " ";
     paragraph = true;
     if (!prefix.empty()) {
@@ -334,7 +370,71 @@ public:
     }
   }
 
+  void Flush() {
+    if (pending.empty()) return;
+    const auto text = ReplaceEmoji(pending);
+    pending.clear();
+    Write(text);
+  }
+
+  std::string CodeStyle() const {
+    return "\\f1" + Scaled("fs", 22) + "\\cf6\\cbpat5" + Scaled("sb", 100) + Scaled("sa", 160) +
+      Scaled("sl", 300) + Scaled("li", 180) + Scaled("ri", 180);
+  }
+
+  // Writes a code block's text in its language's colours. The characters are
+  // exactly those of the plain block, so positions are not affected.
+  void WriteCode(std::wstring_view language, std::wstring_view text) {
+    // Colour table entry by Token; 0 keeps the block's own colour.
+    static constexpr int colors[] = {0, 15, 16, 17, 18, 19, 20, 16, 11};
+    size_t at = 0;
+    for (const auto& span : Highlight(language, text)) {
+      const auto piece = text.substr(at, span.length);
+      at += span.length;
+      const int color = colors[static_cast<int>(span.token)];
+      if (!color) {
+        Write(piece);
+        continue;
+      }
+      document.rtf += "{\\cf" + std::to_string(color) + " ";
+      Write(piece);
+      document.rtf += "}";
+    }
+  }
+
+  void CodeBlock(std::wstring_view language, std::wstring_view text) {
+    StartParagraph(CodeStyle());
+    WriteCode(language, text);
+    EndParagraph();
+  }
+
+  // Draws an image where its alt text would be. A picture follows the text
+  // size like everything else (100 % shows one image pixel per 96 dpi
+  // pixel), but is never wider than the column it sits in. RichEdit holds it
+  // as one object character, U+FFFC.
+  bool EmbedPicture(const std::wstring& target) {
+    if (!pictures) return false;
+    const Picture* picture = pictures(target);
+    if (!picture || !picture->width || !picture->height || picture->hex.empty()) return false;
+    const long long indent = static_cast<long long>(lists.size()) * 320 + static_cast<long long>(quoteDepth) * 280;
+    long long room = cell ? (width - 100) / std::max(columns, 1u) - 200 : width - indent * scale / 100;
+    room = std::max(room, 300LL);
+    long long goalWidth = picture->width * 15LL * scale / 100;
+    long long goalHeight = picture->height * 15LL * scale / 100;
+    if (goalWidth > room) {
+      goalHeight = goalHeight * room / goalWidth;
+      goalWidth = room;
+    }
+    document.rtf += std::string("{\\pict") + (picture->jpeg ? "\\jpegblip" : "\\pngblip") +
+      "\\picw" + std::to_string(picture->width) + "\\pich" + std::to_string(picture->height) +
+      "\\picwgoal" + std::to_string(std::max(goalWidth, 15LL)) + "\\pichgoal" + std::to_string(std::max(goalHeight, 15LL)) +
+      "\n" + picture->hex + "}";
+    document.text += L'\uFFFC';
+    return true;
+  }
+
   void EnterBlock(MD_BLOCKTYPE type, void* detail) {
+    Flush();
     switch (type) {
       case MD_BLOCK_QUOTE: EndParagraph(); ++quoteDepth; break;
       case MD_BLOCK_UL: lists.push_back({1, false}); break;
@@ -352,15 +452,17 @@ public:
         const auto level = static_cast<MD_BLOCK_H_DETAIL*>(detail)->level;
         const int sizes[] = {44, 38, 34, 30, 28, 26};   // half points, H1 to H6
         const int colors[] = {7, 4, 8, 9, 10, 11};      // colour table entries
-        StartParagraph("\\sb260\\sa160\\keepn\\b\\fs" + std::to_string(sizes[level - 1]) +
+        StartParagraph(Scaled("sb", 260) + Scaled("sa", 160) + "\\keepn\\b" + Scaled("fs", sizes[level - 1]) +
           "\\cf" + std::to_string(colors[level - 1]));
-        document.headings.push_back({{}, {}, level, NativePosition(), NativePosition()});
+        document.headings.push_back({{}, {}, level, Position(), Position()});
         heading = &document.headings.back();
         break;
       }
       case MD_BLOCK_CODE:
-        StartParagraph("\\f1\\fs22\\cf6\\cbpat5\\sb100\\sa160\\sl300\\li180\\ri180");
+        StartParagraph(CodeStyle());
         code = true;
+        codeText.clear();
+        codeLanguage = Attribute(static_cast<MD_BLOCK_CODE_DETAIL*>(detail)->lang);
         break;
       case MD_BLOCK_HR:
         StartParagraph("\\cf13");
@@ -373,8 +475,10 @@ public:
         break;
       case MD_BLOCK_TR:
         // RichEdit has no automatic column widths, so columns share the text
-        // width equally. 100 twips are kept back for the cell gaps.
+        // width equally. 100 twips are kept back for the cell gaps. RichEdit
+        // stores a row as U+FFF9 CR, each cell ended by U+0007, U+FFFB CR.
         document.rtf += "\\trowd\\trgaph100\\trleft0";
+        document.text += L"\uFFF9\r";
         for (unsigned i = 0; i < columns; ++i) {
           document.rtf += "\\clbrdrt\\brdrs\\brdrw10\\brdrcf13"
             "\\clbrdrl\\brdrs\\brdrw10\\brdrcf13"
@@ -388,7 +492,8 @@ public:
       case MD_BLOCK_TH:
       case MD_BLOCK_TD: {
         cell = true;
-        document.rtf += "{\\pard\\intbl\\f0\\fs22\\cf1\\sa80\\sb80\\sl300 ";
+        document.rtf += "{\\pard\\intbl\\f0" + Scaled("fs", 22) + "\\cf1" + Scaled("sa", 80) + Scaled("sb", 80) +
+          Scaled("sl", 300) + " ";
         if (type == MD_BLOCK_TH) document.rtf += "\\b\\cf3 ";
         const auto align = static_cast<MD_BLOCK_TD_DETAIL*>(detail)->align;
         if (align == MD_ALIGN_CENTER) document.rtf += "\\qc ";
@@ -400,6 +505,7 @@ public:
   }
 
   void LeaveBlock(MD_BLOCKTYPE type) {
+    Flush();
     switch (type) {
       case MD_BLOCK_H: {
         // Repeated titles get -1, -2 and so on, as GitHub numbers them. A
@@ -420,7 +526,12 @@ public:
       }
       case MD_BLOCK_P:
       case MD_BLOCK_LI: EndParagraph(); prefix.clear(); break;
-      case MD_BLOCK_CODE: EndParagraph(); code = false; break;
+      case MD_BLOCK_CODE:
+        WriteCode(codeLanguage, codeText);
+        codeText.clear();
+        EndParagraph();
+        code = false;
+        break;
       case MD_BLOCK_QUOTE: EndParagraph(); --quoteDepth; break;
       case MD_BLOCK_UL:
       case MD_BLOCK_OL: EndParagraph(); lists.pop_back(); break;
@@ -428,13 +539,12 @@ public:
       case MD_BLOCK_TH:
       case MD_BLOCK_TD:
         document.rtf += "\\cell}";
-        document.text += L'\t';
+        document.text += L'\a';
         cell = false;
         break;
       case MD_BLOCK_TR:
         document.rtf += "\\row\n";
-        document.text += L'\r';
-        if (columns) ++droppedTabs;
+        document.text += L"\uFFFB\r";
         break;
       case MD_BLOCK_TABLE:
         document.rtf += "\\pard\\par ";
@@ -445,13 +555,14 @@ public:
   }
 
   void EnterSpan(MD_SPANTYPE type, void* detail) {
+    Flush();
     if (!paragraph && !cell) StartParagraph();
     document.rtf += "{";
     switch (type) {
       case MD_SPAN_EM: document.rtf += "\\i\\cf14 "; break;
       case MD_SPAN_STRONG: document.rtf += "\\b\\cf3 "; break;
       case MD_SPAN_DEL: document.rtf += "\\strike "; break;
-      case MD_SPAN_CODE: document.rtf += "\\f1\\fs22\\cf6\\highlight5 "; break;
+      case MD_SPAN_CODE: document.rtf += "\\f1" + Scaled("fs", 22) + "\\cf6\\highlight5 "; break;
       case MD_SPAN_A: {
         const auto& href = static_cast<MD_SPAN_A_DETAIL*>(detail)->href;
         openLinks.push_back(document.links.size());
@@ -460,11 +571,24 @@ public:
         break;
       }
       case MD_SPAN_IMG: {
-        // Images are not drawn inline; the label is a link that opens the
-        // picture in the default viewer. This keeps loading text-only fast.
-        const auto& src = static_cast<MD_SPAN_IMG_DETAIL*>(detail)->src;
+        // An image inside the alt text of a picture is not shown at all.
+        if (hideText) {
+          images.push_back(Image::Silent);
+          break;
+        }
+        // A picture the source can supply is drawn inline; anything else
+        // (a remote URL, a missing file) becomes a link labelled with the
+        // alt text that opens the picture in the default viewer. Either
+        // way the image is a link, so clicking a picture opens it too.
+        const auto target = Attribute(static_cast<MD_SPAN_IMG_DETAIL*>(detail)->src);
         openLinks.push_back(document.links.size());
-        document.links.push_back({Attribute(src), Position(), 0, {}});
+        document.links.push_back({target, Position(), 0, {}});
+        if (EmbedPicture(target)) {
+          images.push_back(Image::Picture);
+          hideText = true;
+          break;
+        }
+        images.push_back(Image::Link);
         document.rtf += "\\ul\\cf4 ";
         Write(L"[Image: ");
         break;
@@ -474,28 +598,120 @@ public:
   }
 
   void LeaveSpan(MD_SPANTYPE type) {
-    if (type == MD_SPAN_IMG) Write(L"]");
+    Flush();
+    if (type == MD_SPAN_IMG) {
+      const auto image = images.back();
+      images.pop_back();
+      if (image == Image::Silent) {
+        document.rtf += "}";
+        return;
+      }
+      if (image == Image::Picture) hideText = false;
+      else Write(L"]");
+    }
     if (type == MD_SPAN_A || type == MD_SPAN_IMG) {
       auto& link = document.links[openLinks.back()];
       link.end = Position();
       link.label = document.text.substr(link.start, link.end - link.start);
-      // A link never spans a table row, so the whole label shifts alike.
-      link.sourceStart = link.start - droppedTabs;
-      link.start = link.sourceStart;
-      link.end -= droppedTabs;
+      link.sourceStart = link.start;
       openLinks.pop_back();
     }
     document.rtf += "}";
   }
 };
 
+// YAML front matter: "---" alone on the first line, closed by a "---" or
+// "..." line. Returns the offset where the Markdown body starts, 0 when
+// there is no front matter; `yaml` gets the lines in between.
+size_t FrontMatter(std::string_view markdown, std::string_view& yaml) {
+  const auto lineEnd = [&](size_t from) {
+    const auto end = markdown.find('\n', from);
+    return end == std::string_view::npos ? markdown.size() : end;
+  };
+  const auto line = [&](size_t from, size_t to) {
+    auto text = markdown.substr(from, to - from);
+    while (!text.empty() && (text.back() == '\r' || text.back() == ' ' || text.back() == '\t')) text.remove_suffix(1);
+    return text;
+  };
+  const auto first = lineEnd(0);
+  if (line(0, first) != "---") return 0;
+  for (size_t at = first + 1; at < markdown.size();) {
+    const auto end = lineEnd(at);
+    const auto text = line(at, end);
+    if (text == "---" || text == "...") {
+      yaml = markdown.substr(first + 1, at - first - 1);
+      return std::min(end + 1, markdown.size());
+    }
+    at = end + 1;
+  }
+  return 0;
+}
+
 }
 
 // ===================== Public entry =======================
 
-Document RenderMarkdown(std::string_view markdown, int widthTwips, Theme theme) {
+size_t SourceOffset(const Document& document, std::string_view markdown, long position) {
+  const auto& marks = document.sources;
+  const auto after = std::upper_bound(marks.begin(), marks.end(), position,
+    [](long value, const SourceMark& mark) { return value < mark.position; });
+  if (after == marks.begin()) return 0;
+  const auto& mark = *std::prev(after);
+  // Walks on through the run, one reader character per source character,
+  // but never past the end of its line: markup and entities can make the
+  // two differ, and the line is what matters most.
+  size_t offset = std::min(mark.offset, markdown.size());
+  for (long left = position - mark.position; left > 0 && offset < markdown.size(); ) {
+    const auto byte = static_cast<unsigned char>(markdown[offset]);
+    if (byte == '\r' || byte == '\n') break;
+    size_t length = 1;
+    while (offset + length < markdown.size() && (static_cast<unsigned char>(markdown[offset + length]) & 0xc0) == 0x80) ++length;
+    left -= byte >= 0xf0 ? 2 : 1;
+    offset += length;
+  }
+  return offset;
+}
+
+SourcePlace LocateSource(std::string_view markdown, size_t offset) {
+  SourcePlace place;
+  offset = std::min(offset, markdown.size());
+  for (size_t i = 0; i < offset; ++i) {
+    const auto byte = static_cast<unsigned char>(markdown[i]);
+    if (byte == '\r' || byte == '\n') {
+      const bool pair = byte == '\r' && i + 1 < markdown.size() && markdown[i + 1] == '\n';
+      if (pair && i + 1 < offset) ++i;
+      else if (pair) break;         // the offset is between CR and LF; stay on this line
+      place.richEditOffset += 1;
+      place.editOffset += pair ? 2 : 1;
+      ++place.line;
+      place.column = 1;
+      continue;
+    }
+    if ((byte & 0xc0) == 0x80) continue;           // UTF-8 continuation byte
+    const long units = byte >= 0xf0 ? 2 : 1;        // beyond the BMP: a surrogate pair
+    place.richEditOffset += units;
+    place.editOffset += units;
+    place.column += static_cast<size_t>(units);
+  }
+  return place;
+}
+
+Document RenderMarkdown(std::string_view markdown, int widthTwips, Theme theme, int scalePercent,
+  const PictureSource& pictures) {
   if (markdown.size() > std::numeric_limits<MD_SIZE>::max()) throw std::runtime_error("Markdown is too large.");
-  Renderer renderer(widthTwips, theme);
+  Renderer renderer(widthTwips, theme, scalePercent, pictures);
+  renderer.source = markdown;
+  // Front matter is metadata for static site generators and note apps, not
+  // part of the text; it is shown as a YAML block, as MarkText does, rather
+  // than read as a rule and a heading.
+  std::string_view yaml;
+  if (const auto body = FrontMatter(markdown, yaml)) {
+    if (!yaml.empty()) {
+      renderer.Mark(renderer.Position(), yaml.data());
+      renderer.CodeBlock(L"yaml", FromUtf8(yaml));
+    }
+    markdown.remove_prefix(body);
+  }
   MD_PARSER parser{};
   parser.flags = MD_FLAG_TABLES | MD_FLAG_STRIKETHROUGH | MD_FLAG_TASKLISTS |
     MD_FLAG_PERMISSIVEAUTOLINKS | MD_FLAG_NOHTML;   // GitHub flavour, minus raw HTML
@@ -513,6 +729,19 @@ Document RenderMarkdown(std::string_view markdown, int widthTwips, Theme theme) 
   };
   parser.text = [](MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* context) {
     auto& output = *static_cast<Renderer*>(context);
+    if (output.hideText) return 0;
+    if (output.code) {
+      output.Mark(output.Position() + static_cast<long>(output.codeText.size()), text);
+      output.codeText += type == MD_TEXT_NULLCHAR ? std::wstring(L"\ufffd") : FromUtf8({text, size});
+      return 0;
+    }
+    if (type == MD_TEXT_NORMAL) {
+      output.Mark(output.Position() + static_cast<long>(output.pending.size()), text);
+      output.pending += FromUtf8({text, size});
+      return 0;
+    }
+    output.Flush();
+    output.Mark(output.Position(), text);
     if (type == MD_TEXT_SOFTBR) output.Write(L" ");
     else if (type == MD_TEXT_BR) output.Write(L"\v");
     else if (type == MD_TEXT_NULLCHAR) output.Write(L"\ufffd");
@@ -524,6 +753,7 @@ Document RenderMarkdown(std::string_view markdown, int widthTwips, Theme theme) 
   if (result) {
     throw std::runtime_error("Markdown parsing failed.");
   }
+  renderer.Flush();
   renderer.EndParagraph();
   renderer.document.rtf += "}";
   return std::move(renderer.document);

@@ -187,6 +187,21 @@ public static class WinMDVUI {
     var point = (IntPtr)((y << 16) | (x & 65535));
     SendMessage(window, middle ? 0x208u : 0x202u, IntPtr.Zero, point);
   }
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string className, string title);
+  [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr menu);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetMenuString(IntPtr menu, uint item, StringBuilder text, int length, uint flags);
+  // The items of an open popup menu window (class #32768), separators as "".
+  public static string[] MenuItems(IntPtr menuWindow) {
+    var menu = SendMessage(menuWindow, 0x1e1, IntPtr.Zero, IntPtr.Zero);   // MN_GETHMENU
+    int count = GetMenuItemCount(menu);
+    var items = new string[Math.Max(count, 0)];
+    for (int i = 0; i < items.Length; i++) {
+      var text = new StringBuilder(256);
+      GetMenuString(menu, (uint)i, text, text.Capacity, 0x400);   // MF_BYPOSITION
+      items[i] = text.ToString();
+    }
+    return items;
+  }
 }
 '@
 [void][WinMDVUI]::SetThreadDpiAwarenessContext([IntPtr](-4))
@@ -293,6 +308,22 @@ try {
 
   [WinMDVUI]::Click($window, [int](40 * $scale), [int](20 * $scale))
   Wait-Until { ([WinMDVUI]::Title($window)).StartsWith('reader-fixture.md') } 'Tab switching failed.'
+
+  # Right-click on a tab: its menu, then Copy Full Path / Copy File Name for that tab.
+  Set-Clipboard -Value 'before'
+  $tabPoint = [IntPtr]((([int](20 * $scale)) -shl 16) -bor [int](40 * $scale))
+  [void][WinMDVUI]::PostMessage($window, 0x205, [IntPtr]::Zero, $tabPoint)
+  $menuWindow = [IntPtr]::Zero
+  Wait-Until { $script:menuWindow = [WinMDVUI]::FindWindow('#32768', $null); $script:menuWindow -ne [IntPtr]::Zero } 'Right-clicking a tab did not open its menu.'
+  $items = [WinMDVUI]::MenuItems($menuWindow) -join '|'
+  Assert ($items -eq 'Copy File &Name|Copy Full &Path|Show in &Folder||&Reload|&Close') "The tab menu has the wrong items: $items"
+  Save-Screenshot $window (Join-Path $Artifacts 'WinMDV-tab-menu.png')
+  [void][WinMDVUI]::SendMessage($window, 0x1f, [IntPtr]::Zero, [IntPtr]::Zero)   # WM_CANCELMODE ends the menu
+  Wait-Until { -not [WinMDVUI]::IsWindowVisible($menuWindow) } 'The tab menu did not close.'
+  [void][WinMDVUI]::SendMessage($window, 0x111, [IntPtr]116, [IntPtr]::Zero)
+  Assert ((Get-Clipboard -Raw) -eq $fixture) "Copy Full Path did not put the path on the clipboard: $(Get-Clipboard -Raw)"
+  [void][WinMDVUI]::SendMessage($window, 0x111, [IntPtr]115, [IntPtr]::Zero)
+  Assert ((Get-Clipboard -Raw) -eq 'reader-fixture.md') 'Copy File Name did not put the name on the clipboard.'
   $firstText = [WinMDVUI]::Text($reader)
   Assert ($firstText.Contains('Section 35')) 'Long document is incomplete.'
   [void][WinMDVUI]::SendMessage($splitter, 0x100, [IntPtr]0x24, [IntPtr]::Zero)
@@ -452,7 +483,7 @@ try {
   $process = $null
   Assert ([WinMDVUI]::Setting((Join-Path $tabsProfile 'settings.ini'), 'Count') -eq '20') 'The session did not keep exactly 20 tabs.'
 
-  Write-Output 'PASS: WinMDV branding/About, Ayu Light/Dark switch, tabs, visible find next/previous and wraparound with search focus retained, divider release color, clean scroll margins after sidebar resize, agent-file reload, scroll preservation across a short intermediate version, single-instance opening, session/TOC restore, the 20-tab limit with warnings, two tab rows, tab tooltips, and the minimum window width.'
+  Write-Output 'PASS: WinMDV branding/About, Ayu Light/Dark switch, tabs, visible find next/previous and wraparound with search focus retained, divider release color, clean scroll margins after sidebar resize, agent-file reload, scroll preservation across a short intermediate version, single-instance opening, session/TOC restore, the 20-tab limit with warnings, two tab rows, tab tooltips, the tab right-click menu with Copy Full Path / Copy File Name, and the minimum window width.'
   Write-Output "Screenshot and test profile: $Artifacts"
 } finally {
   if ($process) {

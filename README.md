@@ -15,8 +15,25 @@ and macOS ports are [xmdv](../xmdv) and [macmdv](../macmdv).
   with a header row, column alignment and grid lines
 - Raw HTML is switched off in the parser, so `<script>` and other markup are
   shown as text and nothing in a document can run
-- Images are not drawn inline; they appear as `[Image: …]` links that open
-  the picture (`.png .jpg .jpeg .gif .webp`) in its default application
+- Local pictures are drawn inline (`.png .jpg .jpeg .jpe .jfif .gif .bmp .dib
+  .webp .tif .tiff .ico .heic .heif`, through the Windows Imaging Component;
+  GIFs show their first frame). Pictures follow the text size, never grow past
+  the reading width, are shrunk above 2000 pixels, and open in their default
+  application when clicked. Remote pictures are never downloaded, and remote,
+  missing, unreadable or over-32 MB pictures stay `[Image: …]` links
+- YAML front matter (a leading `---` … `---` block) is shown as a
+  highlighted YAML block instead of a rule and a heading, and stays out of the
+  contents sidebar
+- Syntax highlighting for fenced code blocks in C, C++, C#, Java, Kotlin,
+  JavaScript, TypeScript, JSON, Python, PowerShell, shell, batch, Rust, Go,
+  Swift, SQL/KQL, YAML, INI/TOML, XML/HTML, CSS, CMake, Lua, Ruby, PHP and
+  diff (common aliases such as `c++`, `ps1`, `sh` or `yml` work too); other
+  languages are shown plain
+- GitHub emoji shortcodes (`:rocket:`, `:tada:`, `:white_check_mark:` …,
+  about 570 names) in text; inline code and code blocks are left alone
+- Print (Ctrl+P or the toolbar): always in Ayu Light at normal size,
+  whatever the screen shows, with ¾-inch margins and the file name and page
+  number in the footer; choose "Microsoft Print to PDF" to save a PDF
 - Contents sidebar listing up to 2000 headings as a collapsible tree; clicking
   a heading scrolls to it, the current section follows the reading position,
   and the sidebar can be resized (mouse, or Left / Right / Home / End on the
@@ -30,6 +47,9 @@ and macOS ports are [xmdv](../xmdv) and [macmdv](../macmdv).
   name with the full path as a tooltip, tabs can be dragged to reorder them,
   and middle-click closes one. Opening more files than fit shows a warning
   that lists the refused files
+- Right-click a tab for its menu: Copy File Name, Copy Full Path (to the
+  clipboard; the status line confirms), Show in Folder (Explorer with the
+  file selected), Reload and Close
 - Automatic reload when an open file changes on disk, keeping the reading
   position; a file caught mid-write keeps its last good copy until it can be
   read again
@@ -38,16 +58,30 @@ and macOS ports are [xmdv](../xmdv) and [macmdv](../macmdv).
   files over 64 MB are refused
 - Ayu Dark and Ayu Light themes with the MarkText palettes, switched with the
   toolbar button or Ctrl+T
-- Find bar (Ctrl+F, F3 / Shift+F3), zoom from 50 % to 250 % (Ctrl+Plus /
-  Minus / 0)
-- Edit externally (Ctrl+E) opens the file with its "edit" verb, or Notepad
-  when there is none
+- Find bar (Ctrl+F, F3 / Shift+F3)
+- One text size, 50 % to 250 % in 10 % steps, for body text, headings, code,
+  tables and the contents sidebar: drag the slider at the right of the status
+  bar, click its small or large "A", or use Ctrl+Plus / Minus, Ctrl+wheel or
+  the wheel over the slider; click the percentage or press Ctrl+0 for 100 %.
+  The reading position is kept when the size changes
+- Edit externally (Ctrl+E) opens the file in Notepad (the tabbed Windows 11
+  Notepad, otherwise classic Notepad) at the line being read: the caret goes
+  there and the line is shown at the same height as in WinMDV (moved the way
+  Notepad's own Go To does, so its scrolling carries on smoothly from
+  there), also in Notepad's formatted Markdown view and
+  when the file is already open in another Notepad tab. Without Notepad the
+  program set to edit or open .md (then .txt) files is used, with a line
+  argument for VS Code, Notepad++ and Sublime Text; if none starts, Windows
+  "Open with" is shown, and a failure is reported instead of ignored
+- Tabs, toolbar buttons, the find bar and the text size controls light up
+  under the mouse; Edit externally, Reload and Print are muted while no file
+  is open
 - Drag and drop files onto the window
 - Single instance: launching `WinMDV.exe file.md` while WinMDV runs opens the
   file in the existing window (the 20-tab warning applies there too)
 - Open tabs, active tab, reading positions, folded contents entries, window
-  position and size, sidebar width, contents visibility and theme are
-  remembered between runs
+  position and size, sidebar width, contents visibility, theme and text size
+  are remembered between runs
 
 ## Requirements
 
@@ -100,9 +134,11 @@ WinMDV.exe [options] [file ...]
 | Ctrl+F, F3, Shift+F3 | Find, find next, find previous |
 | Ctrl+B | Show or hide the contents |
 | Ctrl+E | Edit externally |
+| Ctrl+P | Print (Microsoft Print to PDF makes a PDF) |
 | Ctrl+R, F5 | Reload |
 | Ctrl+T | Switch between Ayu Dark and Ayu Light |
-| Ctrl+Plus / Ctrl+Minus / Ctrl+0 | Zoom in / out / reset |
+| Ctrl+Plus / Ctrl+Minus / Ctrl+0 | Larger / smaller / normal text size |
+| Ctrl+wheel | Larger / smaller text size |
 | F6 | Move focus between contents and document |
 | F1 | About WinMDV |
 | Esc | Close the find bar |
@@ -111,7 +147,8 @@ WinMDV.exe [options] [file ...]
 
 Settings live in `%USERPROFILE%\.winmdv\settings.ini` (or the `--profile`
 folder). The file is created when it is missing and rewritten whenever tabs,
-the theme, the window or the sidebar change.
+the theme, the text size (`TextScale`, in percent), the window or the sidebar
+change.
 
 ## Supported files
 
@@ -125,6 +162,7 @@ a new tab only when they end in `.md`, `.markdown` or `.txt`.
 - 20 open documents (two rows of 10 tabs)
 - 2000 entries in the contents sidebar
 - 64 MB per file
+- 32 MB per picture file; pictures above 2000 pixels are shrunk
 
 ## License
 

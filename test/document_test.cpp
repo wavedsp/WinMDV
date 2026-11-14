@@ -16,6 +16,7 @@
  ************************************************************************/
 
 #include "document.h"
+#include "highlight.h"
 #include <windows.h>
 #include <richedit.h>
 #include <iostream>
@@ -47,8 +48,10 @@ std::wstring NativeText(HWND reader, const winmdv::Document& document) {
   EDITSTREAM stream{reinterpret_cast<DWORD_PTR>(&source), 0, Read};
   SendMessageW(reader, EM_STREAMIN, SF_RTF, reinterpret_cast<LPARAM>(&stream));
   Check(!stream.dwError, "RichEdit rejected the generated RTF");
-  std::wstring text(static_cast<size_t>(GetWindowTextLengthW(reader)) + 2, L'\0');
-  GETTEXTEX get{static_cast<DWORD>(text.size() * sizeof(wchar_t)), GT_DEFAULT, 1200, nullptr, nullptr};
+  GETTEXTLENGTHEX count{GTL_NUMCHARS | GTL_PRECISE, 1200};
+  std::wstring text(static_cast<size_t>(SendMessageW(reader, EM_GETTEXTLENGTHEX, reinterpret_cast<WPARAM>(&count), 0)) + 2, L'\0');
+  // GT_RAWTEXT, as the reader uses: positions then agree with EM_EXSETSEL.
+  GETTEXTEX get{static_cast<DWORD>(text.size() * sizeof(wchar_t)), GT_RAWTEXT, 1200, nullptr, nullptr};
   const auto length = SendMessageW(reader, EM_GETTEXTEX, reinterpret_cast<WPARAM>(&get),
     reinterpret_cast<LPARAM>(text.data()));
   text.resize(static_cast<size_t>(length));
@@ -96,6 +99,8 @@ int main() {
         "Predicted heading position");
     }
     Check(placed.links.size() == 4, "Nested link count");
+    // RichEdit keeps the final paragraph mark out of its text.
+    Check(placed.text == placedText + L"\r", "Predicted text matches RichEdit, tables included");
     for (const auto& link : placed.links) {
       Check(placedText.compare(static_cast<size_t>(link.sourceStart), link.label.size(), link.label) == 0,
         "Predicted link position");
@@ -106,6 +111,31 @@ int main() {
     const auto light = winmdv::RenderMarkdown("# Light\n", 12000, winmdv::Theme::AyuLight);
     Check(light.rtf.find("\\red250\\green250\\blue250") != std::string::npos, "Ayu Light page colour");
     Check(NativeText(reader, light).find(L"Light") != std::wstring::npos, "Ayu Light renders");
+    // Text size scales fonts and spacing alike: body 12 pt and H1 22 pt at
+    // 100 % become 18 pt and 33 pt at 150 %; out of range sizes are clamped.
+    const auto larger = winmdv::RenderMarkdown("# Big\n\nBody `code`\n", 12000, winmdv::Theme::AyuDark, 150);
+    Check(larger.rtf.find("\\fs66") != std::string::npos && larger.rtf.find("\\fs36\\cf1\\sa225\\sl510") != std::string::npos &&
+      larger.rtf.find("\\fs33") != std::string::npos, "Text size scales headings, body and code");
+    Check(NativeText(reader, larger).find(L"Body code") != std::wstring::npos, "Scaled RTF renders");
+    const auto clamped = winmdv::RenderMarkdown("Body\n", 12000, winmdv::Theme::AyuDark, 1000);
+    Check(clamped.rtf.find("\\fs60\\cf1") != std::string::npos, "Text size is clamped to 250 %");
+    // A place in the reader leads back to its line in the file, front matter
+    // and code blocks included, for Edit externally.
+    const std::string mapped = "---\ntitle: x\n---\n# Top\r\n\r\nFirst para\n\n```\ncode line\n```\n\n## \xe4\xb8\xad end\n";
+    const auto map = winmdv::RenderMarkdown(mapped);
+    const auto lineOf = [&](std::wstring_view text) {
+      const auto at = map.text.find(text);
+      Check(at != std::wstring::npos, "Mapped text present");
+      return winmdv::LocateSource(mapped, winmdv::SourceOffset(map, mapped, static_cast<long>(at))).line;
+    };
+    Check(lineOf(L"title") == 2 && lineOf(L"Top") == 4 && lineOf(L"First") == 6 && lineOf(L"code line") == 9 &&
+      lineOf(L"\u4e2d end") == 12, "Reader position to source line");
+    const auto para = map.text.find(L"para");
+    Check(winmdv::LocateSource(mapped, winmdv::SourceOffset(map, mapped, static_cast<long>(para))).column == 7,
+      "Reader position to source column");
+    const auto place = winmdv::LocateSource("a\r\nb\n\xe4\xb8\xad\xf0\x9f\x98\x80x", 12);
+    Check(place.line == 3 && place.column == 4 && place.richEditOffset == 7 && place.editOffset == 8,
+      "Source place counts line ends and UTF-16 units");
     const auto hostile = winmdv::RenderMarkdown("# {\\rtf1 injected}\n\n<script>alert(1)</script>\n");
     const auto literal = NativeText(reader, hostile);
     Check(literal.find(L"{\\rtf1 injected}") != std::wstring::npos, "RTF control injection escaped");
@@ -146,6 +176,56 @@ int main() {
     Check(winmdv::DecodeUrl(L"my%20notes%2Ecaf%C3%A9.md") == L"my notes.caf\u00e9.md", "URL escapes");
     Check(winmdv::DecodeUrl(L"100%.md") == L"100%.md", "Incomplete escape kept");
     Check(winmdv::DecodeUrl(L"bad%FF.md") == L"bad%FF.md", "Invalid UTF-8 escape kept");
+
+    // Emoji shortcodes become emoji in text, never inside code or in times.
+    const auto emoji = NativeText(reader, winmdv::RenderMarkdown(
+      "Launch :rocket: at 10:30:00 and :not_an_emoji:, `:tada:`\n\n```\n:smile:\n```\n"));
+    Check(emoji.find(L"Launch \xd83d\xde80 at 10:30:00 and :not_an_emoji:, :tada:") != std::wstring::npos,
+      "Emoji shortcodes in text only");
+    Check(emoji.find(L":smile:") != std::wstring::npos, "No emoji in code blocks");
+
+    // Front matter is shown as a block, not read as a rule and a heading.
+    const auto front = winmdv::RenderMarkdown("---\ntitle: Notes\ntags: [a, b]\n---\n# Body\n");
+    Check(front.headings.size() == 1 && front.headings[0].title == L"Body", "Front matter is not a heading");
+    const auto frontText = NativeText(reader, front);
+    Check(frontText.find(L"title: Notes") != std::wstring::npos && frontText.find(L"---") == std::wstring::npos,
+      "Front matter shown without its fences");
+    Check(frontText.compare(static_cast<size_t>(front.headings[0].sourcePosition), 4, L"Body") == 0,
+      "Heading position after front matter");
+
+    // Highlighting colours code without changing a character of it.
+    const std::string code = "int main() { return 0; } // done\n";
+    const auto highlighted = winmdv::RenderMarkdown("```cpp\n" + code + "```\n");
+    Check(highlighted.rtf.find("\\cf15") != std::string::npos && highlighted.rtf.find("\\cf17") != std::string::npos,
+      "Keywords and comments coloured");
+    Check(NativeText(reader, highlighted).find(L"int main() { return 0; } // done") != std::wstring::npos,
+      "Highlighted code text unchanged");
+    for (const auto* language : {L"cpp", L"python", L"powershell", L"json", L"yaml", L"diff", L"html", L"sql", L"nope"}) {
+      const std::wstring sample = L"x = \"a\\\"b\" # c /* d */ <e f=\"g\"> 0x1F -- h\n+ i\n'j";
+      size_t total = 0;
+      for (const auto& span : winmdv::Highlight(language, sample)) total += span.length;
+      Check(total == sample.size(), "Highlight spans cover the code exactly");
+    }
+
+    // A picture the source supplies is embedded; the image stays a link,
+    // labelled with the object character RichEdit stores for the picture.
+    const winmdv::Picture png{"89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a73"
+      "0000001149444154789c63f8cfc0c0f01f8c8018001df003fdd3d07d260000000049454e44ae426082", false, 2, 2};
+    const winmdv::PictureSource source = [&](const std::wstring& target) {
+      return target == L"p.png" ? &png : nullptr;
+    };
+    const auto pictured = winmdv::RenderMarkdown("Before ![pic](p.png) after ![gone](q.png)\n\n## End\n",
+      12000, winmdv::Theme::AyuDark, 100, source);
+    Check(pictured.rtf.find("\\pngblip") != std::string::npos, "Picture embedded");
+    const auto picturedText = NativeText(reader, pictured);
+    Check(picturedText.find(L"Before \uFFFC after [Image: gone]") != std::wstring::npos, "Picture and missing picture");
+    Check(pictured.links.size() == 2, "Pictures stay links");
+    for (const auto& link : pictured.links) {
+      Check(picturedText.compare(static_cast<size_t>(link.sourceStart), link.label.size(), link.label) == 0,
+        "Predicted picture link position");
+    }
+    Check(picturedText.compare(static_cast<size_t>(pictured.headings[0].sourcePosition), 3, L"End") == 0,
+      "Heading position after a picture");
     std::filesystem::remove(temporary);
     std::cout << "PASS: native RTF tables, Markdown formatting, headings, links, Unicode, and escaping\n";
   } catch (const std::exception& error) {

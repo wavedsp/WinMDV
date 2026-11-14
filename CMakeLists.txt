@@ -24,14 +24,14 @@ add_library(winmdv_parser STATIC
 target_include_directories(winmdv_parser PUBLIC "${md4c_SOURCE_DIR}/src")
 target_compile_definitions(winmdv_parser PRIVATE _CRT_SECURE_NO_WARNINGS)
 
-add_library(winmdv_document STATIC src/document.cpp)
+add_library(winmdv_document STATIC src/document.cpp src/highlight.cpp src/emoji.cpp)
 target_include_directories(winmdv_document PUBLIC src)
 target_compile_definitions(winmdv_document PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(winmdv_document PUBLIC winmdv_parser)
 
 set(WINMDV_OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/bin" CACHE PATH "Executable and license output directory")
-add_executable(WinMDV WIN32 src/main.cpp src/app.rc src/app.manifest)
-target_link_libraries(WinMDV PRIVATE winmdv_document comctl32 comdlg32 shell32 shlwapi dwmapi ole32 uxtheme)
+add_executable(WinMDV WIN32 src/main.cpp src/pictures.cpp src/app.rc src/app.manifest)
+target_link_libraries(WinMDV PRIVATE winmdv_document comctl32 comdlg32 shell32 shlwapi dwmapi ole32 uxtheme windowscodecs)
 set_target_properties(WinMDV PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${WINMDV_OUTPUT}"
   RUNTIME_OUTPUT_DIRECTORY_DEBUG "${WINMDV_OUTPUT}"
