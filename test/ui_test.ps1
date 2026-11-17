@@ -451,7 +451,8 @@ try {
   Wait-Until { ([WinMDVUI]::Title($window)).StartsWith('tab-limit-document-20.md') } 'The 20th file is not the active tab.'
   $tips = [WinMDVUI]::Owned($window, 'tooltips_class32', $false)
   Assert ($tips -ne [IntPtr]::Zero) 'Tab tooltips were not created.'
-  Wait-Until { [long][WinMDVUI]::SendMessage($tips, 0x40d, [IntPtr]::Zero, [IntPtr]::Zero) -eq 20 } 'Not every tab has a tooltip.'
+  # One tool per tab plus the text size control's.
+  Wait-Until { [long][WinMDVUI]::SendMessage($tips, 0x40d, [IntPtr]::Zero, [IntPtr]::Zero) -eq 21 } 'Not every tab has a tooltip.'
   [WinMDVUI]::Click($window, [int](30 * $scale), [int](58 * $scale))
   Wait-Until { ([WinMDVUI]::Title($window)).StartsWith('tab-limit-document-11.md') } 'The second tab row cannot be reached.'
   Save-Screenshot $window (Join-Path $Artifacts 'WinMDV-two-rows.png')

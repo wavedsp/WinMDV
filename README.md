@@ -76,6 +76,9 @@ and macOS ports are [xmdv](../xmdv) and [macmdv](../macmdv).
 - Tabs, toolbar buttons, the find bar and the text size controls light up
   under the mouse; Edit externally, Reload and Print are muted while no file
   is open
+- **Help** (F1) opens a scrollable guide to reading, the toolbar, the tab menu,
+  the text size and every shortcut key, in the current theme; **About** shows
+  the version
 - Drag and drop files onto the window
 - Single instance: launching `WinMDV.exe file.md` while WinMDV runs opens the
   file in the existing window (the 20-tab warning applies there too)
@@ -88,8 +91,8 @@ and macOS ports are [xmdv](../xmdv) and [macmdv](../macmdv).
 - Windows 10 or 11, x64
 - Visual Studio 2022 with the "Desktop development with C++" workload (MSVC
   x64 tools and the bundled CMake), or CMake 3.24 or newer on the `PATH`
-- Network access on first configure: CMake fetches MD4C at a pinned commit and
-  verifies its SHA-256
+- Network access on first build: `get-dependencies.ps1` downloads MD4C at the
+  commit pinned in `native-dependencies.json` and verifies its SHA-256
 
 ## Build
 
@@ -99,8 +102,20 @@ and macOS ports are [xmdv](../xmdv) and [macmdv](../macmdv).
 .\build.ps1 -OutputDirectory D:\apps\WinMDV
 ```
 
-`build.ps1` finds Visual Studio with `vswhere`, configures CMake into `out\`
+`build.ps1` first runs `get-dependencies.ps1`, which unpacks MD4C into the
+git-ignored `native\md4c` folder. The archive is taken, in order, from the
+`artifacts\downloads` cache, from the folder named by the `WAVEDSP_DEPS_MIRROR`
+environment variable, or from the pinned URL, always checked against the pinned
+SHA-256. If the pinned archive has disappeared upstream, the newest MD4C tag is
+used instead with a warning, and the choice is recorded in
+`artifacts\downloads\resolved-dependencies.json` so later builds reuse it; pin
+it in `native-dependencies.json` once it is tested. If nothing can be
+downloaded, the build stops with an error saying which file to restore.
+
+`build.ps1` then finds Visual Studio with `vswhere`, configures CMake into `out\`
 and copies `LICENSE.txt` and `THIRD_PARTY_NOTICES.md` next to the executable.
+A direct CMake configure compiles `native\md4c` when it exists, otherwise CMake
+downloads the pinned archive itself.
 The same build with CMake directly:
 
 ```powershell
@@ -140,7 +155,7 @@ WinMDV.exe [options] [file ...]
 | Ctrl+Plus / Ctrl+Minus / Ctrl+0 | Larger / smaller / normal text size |
 | Ctrl+wheel | Larger / smaller text size |
 | F6 | Move focus between contents and document |
-| F1 | About WinMDV |
+| F1 | Help Topics |
 | Esc | Close the find bar |
 
 ## Settings

@@ -3,6 +3,7 @@ param(
   [string]$OutputDirectory = (Join-Path $PSScriptRoot 'bin')
 )
 $ErrorActionPreference = 'Stop'
+& (Join-Path $PSScriptRoot 'get-dependencies.ps1')
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (!$vs) { throw 'Visual Studio C++ desktop build tools are required.' }

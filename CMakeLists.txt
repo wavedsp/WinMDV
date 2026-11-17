@@ -10,9 +10,18 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 include(FetchContent)
+# The pinned md4c is in native-dependencies.json. build.ps1 runs get-dependencies.ps1,
+# which prepares native/md4c (falling back to the newest md4c if the pin disappears);
+# a plain CMake configure downloads the pinned archive itself.
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/native-dependencies.json" WINMDV_DEPENDENCIES)
+string(JSON MD4C_URL GET "${WINMDV_DEPENDENCIES}" md4c url)
+string(JSON MD4C_SHA256 GET "${WINMDV_DEPENDENCIES}" md4c sha256)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/native/md4c/src/md4c.c")
+  set(FETCHCONTENT_SOURCE_DIR_MD4C "${CMAKE_CURRENT_SOURCE_DIR}/native/md4c")
+endif()
 FetchContent_Declare(md4c
-  URL https://codeload.github.com/mity/md4c/tar.gz/7fc1815a5eeba2af7d6120a76202bf59f3b6e6e4
-  URL_HASH SHA256=924d9a5443b7fa44a341feb027ae7bfd5db7696278920b17474799dce06ed959
+  URL "${MD4C_URL}"
+  URL_HASH SHA256=${MD4C_SHA256}
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE
   SOURCE_SUBDIR unused
 )
@@ -30,7 +39,7 @@ target_compile_definitions(winmdv_document PUBLIC UNICODE _UNICODE NOMINMAX WIN3
 target_link_libraries(winmdv_document PUBLIC winmdv_parser)
 
 set(WINMDV_OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/bin" CACHE PATH "Executable and license output directory")
-add_executable(WinMDV WIN32 src/main.cpp src/pictures.cpp src/app.rc src/app.manifest)
+add_executable(WinMDV WIN32 src/main.cpp src/pictures.cpp src/helpwindow.cpp src/app.rc src/app.manifest)
 target_link_libraries(WinMDV PRIVATE winmdv_document comctl32 comdlg32 shell32 shlwapi dwmapi ole32 uxtheme windowscodecs)
 set_target_properties(WinMDV PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${WINMDV_OUTPUT}"

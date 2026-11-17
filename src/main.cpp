@@ -24,6 +24,7 @@
  ************************************************************************/
 
 #include "document.h"
+#include "helpwindow.h"
 #include "pictures.h"
 #include "resource.h"
 #include "version.h"
@@ -119,6 +120,7 @@ constexpr int CopyPathCommand = 116;
 constexpr int RevealCommand = 117;
 constexpr int ReloadTabCommand = 118;
 constexpr int CloseTabCommand = 119;
+constexpr int HelpCommand = 120;
 constexpr int ScaleStep = 10;      // percent per key press, wheel notch or "A" click
 constexpr int TextScaleTip = 1000; // tooltip id; the tab tools count up from 1
 
@@ -829,7 +831,7 @@ public:
   struct Button { int command; int width; };
   static constexpr Button Buttons[] = {
     {OpenCommand, 68}, {FindCommand, 68}, {EditCommand, 123}, {ReloadCommand, 68},
-    {PrintCommand, 68}, {TocCommand, 94}, {ThemeCommand, 94}, {AboutCommand, 68}
+    {PrintCommand, 68}, {TocCommand, 94}, {ThemeCommand, 94}, {HelpCommand, 60}, {AboutCommand, 68}
   };
 
   // The narrowest client area that keeps every toolbar button and, with
@@ -1161,7 +1163,7 @@ public:
       L"Ctrl+B  Toggle contents     Ctrl+E  Edit externally\r"
       L"Ctrl+P  Print (choose Microsoft Print to PDF for a PDF)\r"
       L"Ctrl+T  Switch between Ayu Dark and Ayu Light\r"
-      L"F1  About WinMDV\r"
+      L"F1  Help\r"
       L"Ctrl+Plus / Minus  Text size     Ctrl+0  Normal size\r\r"
       L"Your tabs and reading positions are saved in %USERPROFILE%\\.winmdv\\settings.ini.");
     CHARFORMAT2W format{};
@@ -1860,6 +1862,7 @@ public:
       case FindPreviousCommand: Find(true); break;
       case EditCommand: ExternalEdit(); break;
       case PrintCommand: Print(); break;
+      case HelpCommand: ShowHelpTopics(); break;
       case AboutCommand: {
         const auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_ABOUTBOX),
           window, AboutProcedure, reinterpret_cast<LPARAM>(this));
@@ -1950,10 +1953,72 @@ public:
     return copied;
   }
 
+  // The Help Topics window, in the current theme's colours.
+  void ShowHelpTopics() const {
+    static const wchar_t* const Markup =
+      L"# WinMDV Help\n"
+      L"WinMDV is a fast, read-only Markdown reader. Open .md files with **Open** or Ctrl+O, drop them onto the "
+      L"window, or start WinMDV with file names.\n"
+      L"## Reading\n"
+      L"- Up to 20 files open in tabs, in at most two rows of ten. Drag a tab to move it; the \u00d7 or a middle-click "
+      L"closes it. Point at a tab to see its full path.\n"
+      L"- **Contents** shows the headings as a tree. Click one to go there; the current section follows as you "
+      L"read. Drag the divider to resize the sidebar.\n"
+      L"- Links to #headings scroll within the file, links to other .md files open in a new tab, and web and "
+      L"mail links open in your browser or mail program.\n"
+      L"- Local pictures are shown in the text; click one to open it.\n"
+      L"- A file that changes on disk reloads by itself and keeps your place.\n"
+      L"## Toolbar\n"
+      L"Open\tOpen one or more Markdown files\n"
+      L"Find\tShow the find bar\n"
+      L"Edit externally\tOpen the file in Notepad at the line you are reading (or in your .md editor)\n"
+      L"Reload\tRead the file again\n"
+      L"Print\tPrint in Ayu Light; choose Microsoft Print to PDF for a PDF\n"
+      L"Contents\tShow or hide the contents sidebar\n"
+      L"Ayu Dark / Light\tSwitch the theme\n"
+      L"Help, About\tThis page, and the version\n"
+      L"Buttons light up under the mouse. Edit externally, Reload and Print are muted while no file is open.\n"
+      L"## Tab menu\n"
+      L"Right-click a tab for **Copy File Name**, **Copy Full Path**, **Show in Folder**, **Reload** and **Close**.\n"
+      L"## Text size\n"
+      L"One size, 50% to 250%, applies to the whole document and the contents. Drag the slider at the right of the "
+      L"status line, click its small or large A, or use the keys below. Click the percentage for 100%.\n"
+      L"## Shortcut keys\n"
+      L"### Files and tabs\n"
+      L"Ctrl+O\tOpen files\n"
+      L"Ctrl+W\tClose the tab\n"
+      L"Ctrl+Tab / Ctrl+Shift+Tab\tNext or previous tab\n"
+      L"Ctrl+1 \u2026 Ctrl+9\tGo to tab 1 \u2026 9\n"
+      L"Ctrl+R or F5\tReload\n"
+      L"Ctrl+E\tEdit externally\n"
+      L"Ctrl+P\tPrint\n"
+      L"### Reading\n"
+      L"Ctrl+F\tFind\n"
+      L"F3 / Shift+F3\tFind next or previous\n"
+      L"Esc\tClose the find bar\n"
+      L"Ctrl+B\tShow or hide the contents\n"
+      L"F6\tMove between the contents and the document\n"
+      L"Ctrl+T\tSwitch between Ayu Dark and Ayu Light\n"
+      L"### Text size\n"
+      L"Ctrl+Plus / Ctrl+Minus\tLarger or smaller text\n"
+      L"Ctrl+wheel\tLarger or smaller text\n"
+      L"Ctrl+0\tNormal size\n"
+      L"### Help\n"
+      L"F1\tThis page\n"
+      L"## Settings\n"
+      L"Open tabs, reading positions, the window, the sidebar, the theme and the text size are kept in "
+      L"%USERPROFILE%\\.winmdv\\settings.ini.\n";
+    const wavedsp::HelpTheme theme{colors->background, colors->foreground, colors->title, colors->accent,
+      colors->muted, colors->surface, colors->dark};
+    wavedsp::ShowHelp(window, L"WinMDV Help Topics", Markup, theme, MAKEINTRESOURCEW(IDI_WINMDV));
+  }
+
   // Called from the message loop before dispatch, so the shortcuts work
   // whichever child window has the focus. Returns true when the key was used.
   bool Key(MSG& message) {
     if (message.message != WM_KEYDOWN) return false;
+    // The help window keeps its own keys.
+    if (GetAncestor(message.hwnd, GA_ROOT) != window) return false;
     const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     const auto key = message.wParam;
@@ -1975,7 +2040,7 @@ public:
       return true;
     }
     if (key == VK_F3) { Find(shift); return true; }
-    if (key == VK_F1) { Command(AboutCommand); return true; }
+    if (key == VK_F1) { Command(HelpCommand); return true; }
     if (key == VK_F5) { Command(ReloadCommand); return true; }
     if (findVisible && key == VK_ESCAPE) { Command(HideFindCommand); return true; }
     if (message.hwnd == search && key == VK_RETURN) { Find(shift); return true; }
@@ -2147,7 +2212,8 @@ public:
       const wchar_t* label = command == OpenCommand ? L"Open" : command == FindCommand ? L"Find" :
         command == EditCommand ? L"Edit externally" : command == ReloadCommand ? L"Reload" :
         command == PrintCommand ? L"Print" :
-        command == TocCommand ? L"Contents" : command == ThemeCommand ? colors->name : L"About";
+        command == TocCommand ? L"Contents" : command == ThemeCommand ? colors->name :
+        command == HelpCommand ? L"Help" : L"About";
       const int buttonWidth = Px(button.width);
       RECT rect{x, strip + Px(5), x + buttonWidth, strip + Px(35)};
       // The mouse lights a button up and underlines it in the accent colour;
