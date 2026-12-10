@@ -1,7 +1,8 @@
 param(
   [string]$Sample,
   [string]$Executable = (Join-Path $PSScriptRoot '..\bin\WinMDV.exe'),
-  [string]$Artifacts = (Join-Path $env:TEMP ('winmdv-ui-' + [guid]::NewGuid().ToString('N')))
+  [string]$Artifacts = (Join-Path $env:TEMP ('winmdv-ui-' + [guid]::NewGuid().ToString('N'))),
+  [switch]$DividerOnly
 )
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Path $Artifacts -Force | Out-Null
@@ -47,6 +48,7 @@ public static class WinMDVUI {
   [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr window);
   [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr window, IntPtr dc);
   [DllImport("user32.dll")] public static extern bool UpdateWindow(IntPtr window);
+  [DllImport("user32.dll")] public static extern bool RedrawWindow(IntPtr window, IntPtr rect, IntPtr region, uint flags);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int command);
   [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr dc, int x, int y);
   [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint process);
@@ -99,6 +101,19 @@ public static class WinMDVUI {
     var dc = GetDC(window);
     try { return GetPixel(dc, rect.Right / 2, rect.Bottom / 2); }
     finally { ReleaseDC(window, dc); }
+  }
+  public static string DividerIssue(IntPtr window, uint expected) {
+    Rect rect; GetClientRect(window, out rect);
+    var dc = GetDC(window);
+    try {
+      for (int y = 0; y < rect.Bottom; y++)
+        for (int x = 0; x < rect.Right; x++) {
+          uint pixel = GetPixel(dc, x, y);
+          if (pixel != expected)
+            return "pixel=" + x + "," + y + "; color=" + pixel.ToString("x");
+        }
+      return null;
+    } finally { ReleaseDC(window, dc); }
   }
   public static string MarginIssue;
   public static bool CleanTopMargin(IntPtr window) {
@@ -244,6 +259,17 @@ function Save-Screenshot([IntPtr]$Window, [string]$Path) {
   $bitmap.Dispose()
 }
 
+function Assert-CleanDivider([uint32]$Color) {
+  [void][WinMDVUI]::RedrawWindow($splitter, [IntPtr]::Zero, [IntPtr]::Zero, 0x105)
+  for ($step = 0; $step -lt 24; $step++) {
+    $direction = if ($step -lt 12) { -120 } else { 120 }
+    [void][WinMDVUI]::SendMessage($tree, 0x20a, [IntPtr]($direction -shl 16), [IntPtr]::Zero)
+    [void][WinMDVUI]::RedrawWindow($tree, [IntPtr]::Zero, [IntPtr]::Zero, 0x505)
+    $issue = [WinMDVUI]::DividerIssue($splitter, $Color)
+    Assert (!$issue) "TOC scrolling overwrote the divider at step $step ($issue)."
+  }
+}
+
 $process = $null
 try {
   $freshProfile = Join-Path $Artifacts 'fresh-profile'
@@ -261,6 +287,17 @@ try {
   $search = [WinMDVUI]::GetDlgItem($window, 4)
   $scale = [WinMDVUI]::GetDpiForWindow($window) / 96.0
   Wait-Until { ([WinMDVUI]::Text($reader)).Length -gt 100 } 'Document did not render.'
+  Assert-CleanDivider 0x211713
+  if ($DividerOnly) {
+    [void][WinMDVUI]::SendMessage($splitter, 0x100, [IntPtr]0x24, [IntPtr]::Zero)
+    Assert-CleanDivider 0x211713
+    [void][WinMDVUI]::SendMessage($splitter, 0x100, [IntPtr]0x23, [IntPtr]::Zero)
+    Assert-CleanDivider 0x211713
+    [void][WinMDVUI]::SendMessage($window, 0x111, [IntPtr]109, [IntPtr]::Zero)
+    Assert-CleanDivider 0xe9e8e7
+    Write-Output "PASS: divider stays uniform while scrolling in both themes and at minimum/maximum sidebar widths. Artifacts: $Artifacts"
+    return
+  }
   if ($Sample -ne $fixture) {
     [void][WinMDVUI]::ShowWindow($window, 3)
     Start-Sleep -Milliseconds 350
@@ -300,6 +337,7 @@ try {
   [void][WinMDVUI]::SendMessage($window, 0x111, [IntPtr]109, [IntPtr]::Zero)
   Wait-Until { [WinMDVUI]::Setting((Join-Path $profile 'settings.ini'), 'Theme') -eq 'light' } 'Light theme was not saved.'
   Assert ([WinMDVUI]::TreeBackground($tree) -eq 0xf5f5f5) 'Contents did not switch to the light palette.'
+  Assert-CleanDivider 0xe9e8e7
   Assert (([WinMDVUI]::Text($reader)).Length -gt 100) 'Document vanished after switching theme.'
   Save-Screenshot $window (Join-Path $Artifacts 'WinMDV-light.png')
   [void][WinMDVUI]::SendMessage($window, 0x111, [IntPtr]109, [IntPtr]::Zero)
@@ -329,7 +367,7 @@ try {
   [void][WinMDVUI]::SendMessage($splitter, 0x100, [IntPtr]0x24, [IntPtr]::Zero)
   $width = [WinMDVUI+Rect]::new()
   [void][WinMDVUI]::GetWindowRect($tree, [ref]$width)
-  Assert ([Math]::Abs(($width.Right - $width.Left) / $scale - 180) -lt 2) 'Minimum sidebar width failed.'
+  Assert ([Math]::Abs(($width.Right - $width.Left) / $scale - 176) -lt 2) 'Minimum sidebar width failed.'
   [void][WinMDVUI]::SendMessage($splitter, 0x201, [IntPtr]1, [IntPtr]::Zero)
   [void][WinMDVUI]::SendMessage($splitter, 0x200, [IntPtr]1, [IntPtr]([int](140 * $scale)))
   [void][WinMDVUI]::SendMessage($splitter, 0x202, [IntPtr]::Zero, [IntPtr]::Zero)

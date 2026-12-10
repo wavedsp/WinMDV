@@ -970,7 +970,9 @@ public:
     ShowWindow(tree, tocVisible ? SW_SHOW : SW_HIDE);
     ShowWindow(splitter, tocVisible ? SW_SHOW : SW_HIDE);
     ShowWindow(search, findVisible ? SW_SHOW : SW_HIDE);
-    MoveWindow(tree, 0, top + Px(32), actualSidebar, std::max(0, bottom - top - Px(32)), TRUE);
+    // Keep the tree's painting and scroll blits outside the divider's hit area.
+    MoveWindow(tree, 0, top + Px(32), std::max(0, actualSidebar - Px(4)),
+      std::max(0, bottom - top - Px(32)), TRUE);
     MoveWindow(splitter, actualSidebar - Px(4), top, Px(8), bottom - top, TRUE);
     const int left = actualSidebar + (tocVisible ? Px(4) : 0);
     // Keep vertical padding outside RichEdit so table scroll blits cannot draw into it.
