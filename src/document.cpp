@@ -33,7 +33,9 @@ extern "C" {
 #include <fstream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <stdexcept>
+#include <vector>
 
 namespace winmdv {
 
@@ -226,9 +228,59 @@ std::wstring Attribute(const MD_ATTRIBUTE& attribute) {
 
 // ===================== Renderer =======================
 
+// The reader's faces, as the RTF font table numbers them.
+enum class Face { Text, Code, Strong };
+
+// Advance width of `ch` in `face`, in units of 1/2200 em, for laying tables
+// out. RichEdit has no automatic column widths, so the renderer measures the
+// cells itself with the same fonts RichEdit draws them in.
+int Advance(wchar_t ch, Face face) {
+  struct Fonts {
+    HDC dc = CreateCompatibleDC(nullptr);
+    HFONT fonts[3]{};
+    std::vector<int16_t> widths[3];
+    std::mutex lock;
+    Fonts() {
+      const wchar_t* names[] = {L"Segoe UI", L"Consolas", L"Segoe UI Semibold"};
+      for (int i = 0; i < 3; ++i) {
+        fonts[i] = CreateFontW(-2200, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+          OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, names[i]);
+        widths[i].assign(0x10000, -1);
+      }
+    }
+    ~Fonts() {
+      for (const auto font : fonts) if (font) DeleteObject(font);
+      if (dc) DeleteDC(dc);
+    }
+  };
+  static Fonts fonts;
+  // East Asian text falls back to a font where it is a full em wide, and an
+  // emoji is about an em for its two surrogates.
+  if (ch >= 0xd800 && ch <= 0xdfff) return 1100;
+  if ((ch >= 0x1100 && ch <= 0x115f) || (ch >= 0x2e80 && ch <= 0xa4cf) || (ch >= 0xac00 && ch <= 0xd7a3) ||
+    (ch >= 0xf900 && ch <= 0xfaff) || (ch >= 0xff00 && ch <= 0xff60)) return 2200;
+  const auto index = static_cast<int>(face);
+  std::lock_guard guard(fonts.lock);
+  auto& width = fonts.widths[index][ch];
+  if (width < 0) {
+    INT measured = 1100;
+    if (!fonts.dc || !fonts.fonts[index] || !SelectObject(fonts.dc, fonts.fonts[index]) ||
+      !GetCharWidth32W(fonts.dc, ch, ch, &measured)) measured = 1100;
+    width = static_cast<int16_t>(std::clamp(measured, 0, 8800));
+  }
+  return width;
+}
+
 struct List {
   unsigned next;    // number of the next ordered item
   bool ordered;
+};
+
+// The widest a column's content wants to be, and the narrowest it can be
+// without breaking a word, both in twips.
+struct ColumnSize {
+  double widest = 0;
+  double longestWord = 0;
 };
 
 // Receives the MD4C callbacks and writes RTF and the matching plain text side
@@ -247,6 +299,18 @@ public:
   bool hideText = false;        // inside an image drawn as a picture: its alt text is not shown
   unsigned columns = 0;
   unsigned quoteDepth = 0;
+  unsigned strongDepth = 0;
+  unsigned codeDepth = 0;       // open inline code spans
+  // The table being written: its rows go out with a placeholder where the
+  // cell definitions belong, filled in once every cell has been measured.
+  size_t tableStart = 0;
+  std::vector<bool> rowHeaders;
+  std::vector<ColumnSize> columnSizes;
+  unsigned cellIndex = 0;
+  double lineWidth = 0;         // the current cell's line, twips
+  double wordWidth = 0;
+  double cellWord = 0;          // its longest word so far
+  static constexpr char RowPlaceholder = '\x01';
   std::wstring pending;         // ordinary text not yet written, so a :shortcode: split
                                 // across MD4C callbacks is still seen whole
   std::wstring codeText;        // the current code block, coloured when it ends
@@ -307,7 +371,7 @@ public:
         "\\red255\\green143\\blue64;\\red170\\green217\\blue76;\\red125\\green133\\blue143;"
         "\\red210\\green166\\blue255;\\red255\\green180\\blue84;\\red89\\green194\\blue255;}";
     document.rtf = std::string("{\\rtf1\\ansi\\ansicpg1252\\deff0\\uc1"
-      "{\\fonttbl{\\f0 Segoe UI;}{\\f1 Consolas;}}") + colors +
+      "{\\fonttbl{\\f0 Segoe UI;}{\\f1 Consolas;}{\\f2 Segoe UI Semibold;}}") + colors +
       "\\viewkind4" + Scaled("deftab", 400) + "\\paperw" + std::to_string(width) +
       "\\margl0\\margr0\\f0" + Scaled("fs", 24) + "\\cf1 ";
   }
@@ -320,6 +384,114 @@ public:
   }
 
   long Position() const { return static_cast<long>(document.text.size()); }
+
+  // Strong text, table headers and headings use the semibold face rather
+  // than bold, which is heavy at reading sizes.
+  static constexpr const char* Strong = "\\f2";
+
+  // Half points of inline code: a step below the text around it, since
+  // Consolas runs larger than Segoe UI at the same size.
+  int CodeSize() const { return cell ? 20 : 22; }
+
+  // Adds a written character to the current table cell's measurements.
+  void MeasureCell(wchar_t ch) {
+    if (ch == L'\v') {
+      lineWidth = wordWidth = 0;
+      return;
+    }
+    const auto face = codeDepth ? Face::Code : strongDepth || tableHeader ? Face::Strong : Face::Text;
+    const int size = codeDepth ? CodeSize() : 22;
+    const double advance = Advance(ch, face) * static_cast<double>(size) * scale / (220.0 * 100);
+    lineWidth += advance;
+    // RichEdit wraps at spaces and after hyphens.
+    if (ch == L' ' || ch == L'\t') wordWidth = 0;
+    else {
+      wordWidth += advance;
+      cellWord = std::max(cellWord, wordWidth);
+      if (ch == L'-') wordWidth = 0;
+    }
+    if (cellIndex < columnSizes.size()) {
+      auto& column = columnSizes[cellIndex];
+      column.widest = std::max(column.widest, lineWidth);
+      column.longestWord = std::max(column.longestWord, cellWord);
+    }
+  }
+
+  // Column widths for the table just measured, in twips: each column gets
+  // what its longest word needs, and the room left over goes to the columns
+  // in proportion to how much more they want, as browsers lay tables out.
+  // A table whose content fits is only as wide as it needs to be. When even
+  // the longest words don't fit, short columns keep theirs and only the
+  // columns with the longest words are cut to a common width, breaking
+  // their words, rather than squeezing every column alike.
+  std::vector<long> ColumnWidths() const {
+    const double available = width - 100.0;
+    constexpr double padding = 260;     // \trgaph on both sides, borders and some slack
+    const double floor = 400, ceiling = available / 2;
+    std::vector<double> narrowest, widest;
+    double totalNarrowest = 0, totalWidest = 0;
+    for (const auto& column : columnSizes) {
+      const double low = std::clamp(column.longestWord + padding, floor, std::max(floor, ceiling));
+      narrowest.push_back(low);
+      totalNarrowest += low;
+    }
+    if (totalNarrowest > available) {
+      auto sorted = narrowest;
+      std::sort(sorted.begin(), sorted.end());
+      double rest = available, cap = 0;
+      for (size_t i = 0; i < sorted.size(); ++i) {
+        const auto left = static_cast<double>(sorted.size() - i);
+        if (sorted[i] * left > rest) {
+          cap = rest / left;
+          break;
+        }
+        rest -= sorted[i];
+      }
+      totalNarrowest = 0;
+      for (auto& low : narrowest) totalNarrowest += low = std::min(low, cap);
+    }
+    for (size_t i = 0; i < columnSizes.size(); ++i) {
+      widest.push_back(std::max(columnSizes[i].widest + padding, narrowest[i]));
+      totalWidest += widest.back();
+    }
+    std::vector<long> result;
+    for (size_t i = 0; i < columnSizes.size(); ++i) {
+      double size = widest[i];
+      if (totalWidest > available) {
+        size = totalNarrowest >= available
+          ? available * narrowest[i] / totalNarrowest
+          : narrowest[i] + (widest[i] - narrowest[i]) * (available - totalNarrowest) / (totalWidest - totalNarrowest);
+      }
+      result.push_back(static_cast<long>(size));
+    }
+    return result;
+  }
+
+  // Puts each row's cell definitions in place of its placeholder.
+  void FinishTable() {
+    const auto widths = ColumnWidths();
+    std::string definitions[2];
+    for (int header = 0; header < 2; ++header) {
+      long edge = 0;
+      for (const auto size : widths) {
+        edge += size;
+        definitions[header] += "\\clbrdrt\\brdrs\\brdrw10\\brdrcf13"
+          "\\clbrdrl\\brdrs\\brdrw10\\brdrcf13"
+          "\\clbrdrb\\brdrs\\brdrw10\\brdrcf13"
+          "\\clbrdrr\\brdrs\\brdrw10\\brdrcf13\\clcbpat" +
+          std::to_string(header ? 5 : 2) + "\\cellx" + std::to_string(edge);
+      }
+    }
+    std::string table;
+    table.reserve(document.rtf.size() - tableStart + rowHeaders.size() * definitions[0].size());
+    size_t row = 0;
+    for (size_t at = tableStart; at < document.rtf.size(); ++at) {
+      const char ch = document.rtf[at];
+      if (ch != RowPlaceholder) table += ch;
+      else table += definitions[row < rowHeaders.size() && rowHeaders[row++] ? 1 : 0];
+    }
+    document.rtf.replace(tableStart, std::string::npos, table);
+  }
 
   void EndParagraph() {
     if (!paragraph) return;
@@ -352,6 +524,7 @@ public:
     for (const wchar_t ch : text) {
       if (heading) heading->title += ch == L'\n' ? L' ' : ch;
       if (ch == L'\r') continue;
+      if (cell) MeasureCell(ch == L'\n' ? L'\v' : ch);
       // \v is RichEdit's soft line break, a new line inside the same paragraph.
       if (ch == L'\n' || ch == L'\v') {
         document.rtf += "\\line ";
@@ -425,6 +598,15 @@ public:
       goalHeight = goalHeight * room / goalWidth;
       goalWidth = room;
     }
+    if (cell && cellIndex < columnSizes.size()) {
+      // A picture is one unbreakable word.
+      lineWidth += static_cast<double>(goalWidth);
+      wordWidth += static_cast<double>(goalWidth);
+      cellWord = std::max(cellWord, wordWidth);
+      auto& column = columnSizes[cellIndex];
+      column.widest = std::max(column.widest, lineWidth);
+      column.longestWord = std::max(column.longestWord, cellWord);
+    }
     document.rtf += std::string("{\\pict") + (picture->jpeg ? "\\jpegblip" : "\\pngblip") +
       "\\picw" + std::to_string(picture->width) + "\\pich" + std::to_string(picture->height) +
       "\\picwgoal" + std::to_string(std::max(goalWidth, 15LL)) + "\\pichgoal" + std::to_string(std::max(goalHeight, 15LL)) +
@@ -452,7 +634,7 @@ public:
         const auto level = static_cast<MD_BLOCK_H_DETAIL*>(detail)->level;
         const int sizes[] = {44, 38, 34, 30, 28, 26};   // half points, H1 to H6
         const int colors[] = {7, 4, 8, 9, 10, 11};      // colour table entries
-        StartParagraph(Scaled("sb", 260) + Scaled("sa", 160) + "\\keepn\\b" + Scaled("fs", sizes[level - 1]) +
+        StartParagraph(Scaled("sb", 260) + Scaled("sa", 160) + "\\keepn" + Strong + Scaled("fs", sizes[level - 1]) +
           "\\cf" + std::to_string(colors[level - 1]));
         document.headings.push_back({{}, {}, level, Position(), Position()});
         heading = &document.headings.back();
@@ -472,29 +654,28 @@ public:
       case MD_BLOCK_TABLE:
         EndParagraph();
         columns = static_cast<MD_BLOCK_TABLE_DETAIL*>(detail)->col_count;
+        tableStart = document.rtf.size();
+        rowHeaders.clear();
+        columnSizes.assign(columns, {});
         break;
       case MD_BLOCK_TR:
-        // RichEdit has no automatic column widths, so columns share the text
-        // width equally. 100 twips are kept back for the cell gaps. RichEdit
-        // stores a row as U+FFF9 CR, each cell ended by U+0007, U+FFFB CR.
-        document.rtf += "\\trowd\\trgaph100\\trleft0";
+        // The cell definitions take the placeholder's place when the table
+        // ends (FinishTable). 100 twips are kept back for the cell gaps.
+        // RichEdit stores a row as U+FFF9 CR, each cell ended by U+0007,
+        // U+FFFB CR.
+        document.rtf += std::string("\\trowd\\trgaph100\\trleft0") + RowPlaceholder;
         document.text += L"\uFFF9\r";
-        for (unsigned i = 0; i < columns; ++i) {
-          document.rtf += "\\clbrdrt\\brdrs\\brdrw10\\brdrcf13"
-            "\\clbrdrl\\brdrs\\brdrw10\\brdrcf13"
-            "\\clbrdrb\\brdrs\\brdrw10\\brdrcf13"
-            "\\clbrdrr\\brdrs\\brdrw10\\brdrcf13\\clcbpat" +
-            std::to_string(tableHeader ? 5 : 2) + "\\cellx" +
-            std::to_string(static_cast<unsigned>(width - 100) * (i + 1) / columns);
-        }
+        rowHeaders.push_back(tableHeader);
+        cellIndex = 0;
         break;
       case MD_BLOCK_THEAD: tableHeader = true; break;
       case MD_BLOCK_TH:
       case MD_BLOCK_TD: {
         cell = true;
+        lineWidth = wordWidth = cellWord = 0;
         document.rtf += "{\\pard\\intbl\\f0" + Scaled("fs", 22) + "\\cf1" + Scaled("sa", 80) + Scaled("sb", 80) +
           Scaled("sl", 300) + " ";
-        if (type == MD_BLOCK_TH) document.rtf += "\\b\\cf3 ";
+        if (type == MD_BLOCK_TH) document.rtf += std::string(Strong) + "\\cf3 ";
         const auto align = static_cast<MD_BLOCK_TD_DETAIL*>(detail)->align;
         if (align == MD_ALIGN_CENTER) document.rtf += "\\qc ";
         if (align == MD_ALIGN_RIGHT) document.rtf += "\\qr ";
@@ -541,12 +722,14 @@ public:
         document.rtf += "\\cell}";
         document.text += L'\a';
         cell = false;
+        ++cellIndex;
         break;
       case MD_BLOCK_TR:
         document.rtf += "\\row\n";
         document.text += L"\uFFFB\r";
         break;
       case MD_BLOCK_TABLE:
+        FinishTable();
         document.rtf += "\\pard\\par ";
         document.text += L'\r';
         break;
@@ -560,9 +743,9 @@ public:
     document.rtf += "{";
     switch (type) {
       case MD_SPAN_EM: document.rtf += "\\i\\cf14 "; break;
-      case MD_SPAN_STRONG: document.rtf += "\\b\\cf3 "; break;
+      case MD_SPAN_STRONG: ++strongDepth; document.rtf += std::string(Strong) + "\\cf3 "; break;
       case MD_SPAN_DEL: document.rtf += "\\strike "; break;
-      case MD_SPAN_CODE: document.rtf += "\\f1" + Scaled("fs", 22) + "\\cf6\\highlight5 "; break;
+      case MD_SPAN_CODE: ++codeDepth; document.rtf += "\\f1" + Scaled("fs", CodeSize()) + "\\cf6\\highlight5 "; break;
       case MD_SPAN_A: {
         const auto& href = static_cast<MD_SPAN_A_DETAIL*>(detail)->href;
         openLinks.push_back(document.links.size());
@@ -599,6 +782,8 @@ public:
 
   void LeaveSpan(MD_SPANTYPE type) {
     Flush();
+    if (type == MD_SPAN_STRONG && strongDepth) --strongDepth;
+    if (type == MD_SPAN_CODE && codeDepth) --codeDepth;
     if (type == MD_SPAN_IMG) {
       const auto image = images.back();
       images.pop_back();

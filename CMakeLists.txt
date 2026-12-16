@@ -36,7 +36,7 @@ target_compile_definitions(winmdv_parser PRIVATE _CRT_SECURE_NO_WARNINGS)
 add_library(winmdv_document STATIC src/document.cpp src/highlight.cpp src/emoji.cpp)
 target_include_directories(winmdv_document PUBLIC src)
 target_compile_definitions(winmdv_document PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(winmdv_document PUBLIC winmdv_parser)
+target_link_libraries(winmdv_document PUBLIC winmdv_parser gdi32)
 
 # The RichEdit reader and inline pictures, shared by WinMDV.exe and the
 # Total Commander Lister plugin.

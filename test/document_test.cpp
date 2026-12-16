@@ -117,6 +117,29 @@ int main() {
     Check(larger.rtf.find("\\fs66") != std::string::npos && larger.rtf.find("\\fs36\\cf1\\sa225\\sl510") != std::string::npos &&
       larger.rtf.find("\\fs33") != std::string::npos, "Text size scales headings, body and code");
     Check(NativeText(reader, larger).find(L"Body code") != std::wstring::npos, "Scaled RTF renders");
+    // Columns are as wide as their content wants, and a table whose content
+    // fits leaves the rest of the page empty.
+    const auto edges = [](const std::string& rtf) {
+      std::vector<long> found;
+      for (size_t at = rtf.find("\\cellx"); at != std::string::npos; at = rtf.find("\\cellx", at + 1))
+        found.push_back(std::stol(rtf.substr(at + 6)));
+      return found;
+    };
+    const auto narrow = edges(winmdv::RenderMarkdown("| # | Name |\n|---|---|\n| 1 | Alpha |\n", 12000).rtf);
+    Check(narrow.size() == 4 && narrow[0] < narrow[1] - narrow[0] && narrow[1] < 6000 && narrow[0] == narrow[2],
+      "Narrow table keeps its content width");
+    const auto wide = winmdv::RenderMarkdown(
+      std::string("| # | Text |\n|---|---|\n| 1 | short |\n") +
+      "| 2 | " + [] { std::string s; for (int i = 0; i < 300; ++i) s += "lorem "; return s; }() + "|\n", 12000);
+    const auto wideEdges = edges(wide.rtf);
+    Check(wideEdges.size() == 6 && wideEdges[1] <= 11900 && wideEdges[1] > 11000 && wideEdges[0] < 1500,
+      "Long column fills the page, short one stays narrow");
+    Check(NativeText(reader, wide).find(L"lorem lorem") != std::wstring::npos, "Sized table renders");
+    const std::string longWord(80, 'x');
+    const auto crowded = edges(winmdv::RenderMarkdown("| Status | A | B | C |\n|---|---|---|---|\n| ZERO | " +
+      longWord + " | " + longWord + " | " + longWord + " |\n", 12000).rtf);
+    Check(crowded.size() == 8 && crowded[0] >= 800 && crowded[3] <= 11900 && crowded[2] - crowded[1] == crowded[3] - crowded[2],
+      "Unbreakable words that don't fit squeeze only their own columns");
     const auto clamped = winmdv::RenderMarkdown("Body\n", 12000, winmdv::Theme::AyuDark, 1000);
     Check(clamped.rtf.find("\\fs60\\cf1") != std::string::npos, "Text size is clamped to 250 %");
     // A place in the reader leads back to its line in the file, front matter
