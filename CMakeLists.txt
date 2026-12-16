@@ -38,15 +38,49 @@ target_include_directories(winmdv_document PUBLIC src)
 target_compile_definitions(winmdv_document PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(winmdv_document PUBLIC winmdv_parser)
 
+# The RichEdit reader and inline pictures, shared by WinMDV.exe and the
+# Total Commander Lister plugin.
+add_library(winmdv_reader STATIC src/reader.cpp src/pictures.cpp)
+target_link_libraries(winmdv_reader PUBLIC winmdv_document ole32 windowscodecs)
+
 set(WINMDV_OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/bin" CACHE PATH "Executable and license output directory")
-add_executable(WinMDV WIN32 src/main.cpp src/pictures.cpp src/helpwindow.cpp src/app.rc src/app.manifest)
-target_link_libraries(WinMDV PRIVATE winmdv_document comctl32 comdlg32 shell32 shlwapi dwmapi ole32 uxtheme windowscodecs)
+add_executable(WinMDV WIN32 src/main.cpp src/helpwindow.cpp src/app.rc src/app.manifest)
+target_link_libraries(WinMDV PRIVATE winmdv_reader comctl32 comdlg32 shell32 shlwapi dwmapi ole32 uxtheme windowscodecs)
 set_target_properties(WinMDV PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${WINMDV_OUTPUT}"
   RUNTIME_OUTPUT_DIRECTORY_DEBUG "${WINMDV_OUTPUT}"
   RUNTIME_OUTPUT_DIRECTORY_RELEASE "${WINMDV_OUTPUT}"
 )
 target_compile_definitions(WinMDV PRIVATE _WIN32_WINNT=0x0A00)
+
+# WinMDV.wlx64, the Lister plugin, built next to WinMDV.exe.
+add_library(WinMDVLister SHARED src/lister.cpp src/lister.rc src/lister.def)
+target_link_libraries(WinMDVLister PRIVATE winmdv_reader comctl32 shell32 uxtheme)
+set_target_properties(WinMDVLister PROPERTIES
+  OUTPUT_NAME WinMDV
+  SUFFIX ".wlx64"
+  PDB_NAME WinMDV.wlx64
+  RUNTIME_OUTPUT_DIRECTORY "${WINMDV_OUTPUT}"
+  RUNTIME_OUTPUT_DIRECTORY_DEBUG "${WINMDV_OUTPUT}"
+  RUNTIME_OUTPUT_DIRECTORY_RELEASE "${WINMDV_OUTPUT}"
+)
+target_compile_definitions(WinMDVLister PRIVATE _WIN32_WINNT=0x0A00)
+
+# WinMDV_wlx.zip: Total Commander offers to install a plugin from an archive
+# with pluginst.inf at its root. `file=` names the 32-bit file; 64-bit Total
+# Commander appends "64" itself.
+set(WINMDV_PACKAGE "${CMAKE_CURRENT_BINARY_DIR}/lister-package")
+# The build changes into WORKING_DIRECTORY before any command runs.
+file(MAKE_DIRECTORY "${WINMDV_PACKAGE}")
+add_custom_command(TARGET WinMDVLister POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:WinMDVLister>" "${CMAKE_CURRENT_SOURCE_DIR}/src/pluginst.inf"
+    "${WINMDV_PACKAGE}"
+  COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" "${WINMDV_PACKAGE}/LICENSE.txt"
+  COMMAND ${CMAKE_COMMAND} -E tar cf "${WINMDV_OUTPUT}/WinMDV_wlx.zip" --format=zip
+    WinMDV.wlx64 pluginst.inf LICENSE.txt
+  WORKING_DIRECTORY "${WINMDV_PACKAGE}"
+  VERBATIM
+)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -56,7 +90,7 @@ if(BUILD_TESTING)
 endif()
 
 if(MSVC)
-  foreach(target winmdv_document WinMDV)
+  foreach(target winmdv_document winmdv_reader WinMDV WinMDVLister)
     target_compile_options(${target} PRIVATE /W4 /WX /permissive- /utf-8 /EHsc)
   endforeach()
   if(BUILD_TESTING)

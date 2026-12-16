@@ -20,3 +20,5 @@ if ($Test) {
   if ($LASTEXITCODE) { throw 'Native tests failed.' }
 }
 Write-Output "Executable: $(Join-Path $OutputDirectory 'WinMDV.exe')"
+Write-Output "Lister plugin: $(Join-Path $OutputDirectory 'WinMDV.wlx64')"
+Write-Output "Plugin package: $(Join-Path $OutputDirectory 'WinMDV_wlx.zip')"

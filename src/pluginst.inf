@@ -1,0 +1,5 @@
+[plugininstall]
+description=WinMDV - Markdown viewer with a contents sidebar
+type=wlx
+file=WinMDV.wlx
+defaultdir=WinMDV

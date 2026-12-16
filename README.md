@@ -97,7 +97,7 @@ and macOS ports are [xmdv](../xmdv) and [macmdv](../macmdv).
 ## Build
 
 ```powershell
-.\build.ps1          # Release build, writes bin\WinMDV.exe
+.\build.ps1          # Release build, writes bin\WinMDV.exe and bin\WinMDV.wlx64
 .\build.ps1 -Test    # also runs the ctest suite (Markdown rendering tests)
 .\build.ps1 -OutputDirectory D:\apps\WinMDV
 ```
@@ -178,6 +178,40 @@ a new tab only when they end in `.md`, `.markdown` or `.txt`.
 - 2000 entries in the contents sidebar
 - 64 MB per file
 - 32 MB per picture file; pictures above 2000 pixels are shrunk
+
+## Total Commander Lister plugin
+
+Every build also writes `WinMDV.wlx64`, a 64-bit Lister plugin for Total
+Commander made from the same reader code, and `WinMDV_wlx.zip`, the plugin
+packed with `pluginst.inf` for automatic installation. It shows one document
+per Lister window: there are no tabs, find bar, printing or external editing.
+It does show the same rendering, pictures, themes and contents sidebar.
+
+To install it, open `WinMDV_wlx.zip` in Total Commander (Enter or Ctrl+PgDn)
+and accept the install prompt, or open Configuration > Options > Plugins >
+Lister plugins (WLX), choose Add and pick `WinMDV.wlx64`. Press F3 on a
+`.md`, `.markdown`, `.mdown`, `.mkd`, `.mkdn` or `.mdwn` file. Other files are
+shown only with Lister's "Show as" choice for plugins. Replace a loaded plugin
+only while Total Commander is closed.
+
+| Keys | Action |
+| --- | --- |
+| Ctrl+B | Show or hide the contents |
+| Ctrl+T | Switch between Ayu Dark and Ayu Light |
+| Ctrl+Plus / Ctrl+Minus / Ctrl+0, Ctrl+wheel | Text size |
+| F6 | Move focus between contents and document |
+| Alt+Left, mouse back button | Back, after following a Markdown link |
+| F7, F3 (Lister) | Find, find next |
+
+The right-click menu has Copy, Select all, Back and the same settings. All
+other keys, such as Esc, N, P and the Lister menu keys, go to Lister.
+Clicking a link to another Markdown file opens it in the same window. Web and
+mail links open in the browser, and pictures open in the default viewer. The
+document reloads when the file changes on disk.
+
+The plugin keeps `TextScale`, `SidebarWidth`, `TocVisible` and `Theme`
+(`auto`, `dark` or `light`) in the `[WinMDV]` section of Total Commander's
+`lsplugin.ini`. With `auto`, the theme follows Total Commander's dark mode.
 
 ## License
 

@@ -1,0 +1,36 @@
+/************************************************************************
+ *
+ *  WinMDV - Lister Plugin Resources
+ *
+ *  FILE:      lister.rc
+ *
+ *  PURPOSE:   Version information of WinMDV.wlx64.
+ *
+ *  Update:    2026.12 Created for WinMDV
+ *
+ ************************************************************************/
+
+#include <windows.h>
+#include "version.h"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION WINMDV_VERSION_MAJOR,WINMDV_VERSION_MINOR,WINMDV_VERSION_PATCH,0
+ PRODUCTVERSION WINMDV_VERSION_MAJOR,WINMDV_VERSION_MINOR,WINMDV_VERSION_PATCH,0
+ FILETYPE VFT_DLL
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "FileDescription", "WinMDV - Markdown Lister plugin for Total Commander\0"
+      VALUE "ProductName", "WinMDV\0"
+      VALUE "FileVersion", WINMDV_VERSION_STRING "\0"
+      VALUE "ProductVersion", WINMDV_VERSION_STRING "\0"
+      VALUE "OriginalFilename", "WinMDV.wlx64\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
