@@ -605,7 +605,8 @@ public:
   }
 
   // Links are checked by winmdv::ResolveLink. A Markdown link replaces the
-  // document in this window; Alt+Left comes back.
+  // document in this window; Alt+Left comes back. The plugin shows Markdown
+  // only, so a PDF opens in the default viewer like a picture.
   void OpenLink(const std::wstring& target) {
     const auto link = winmdv::ResolveLink(path, target);
     switch (link.kind) {
@@ -630,6 +631,7 @@ public:
         if (!link.fragment.empty()) OpenLink(link.fragment);
         return;
       }
+      case winmdv::LinkAction::Kind::Pdf:
       case winmdv::LinkAction::Kind::Picture:
         ShellExecuteW(window, L"open", link.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;

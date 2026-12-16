@@ -62,14 +62,14 @@ void ShowDocument(HWND reader, Document& document);
 // What a clicked link should do. A document can come from anywhere, so a
 // link is never handed to the shell blindly: only web and mail links go out
 // to the browser. Anything else must be a path relative to the document (or
-// a drive path); Markdown is shown, a picture opens in the default viewer,
-// and everything else, executables and other URL schemes included, is
-// ignored.
+// a drive path); Markdown and PDF are shown, a picture opens in the default
+// viewer, and everything else, executables and other URL schemes included,
+// is ignored.
 struct LinkAction {
-  enum class Kind { Ignore, Anchor, Web, Markdown, Picture };
+  enum class Kind { Ignore, Anchor, Web, Markdown, Pdf, Picture };
   Kind kind = Kind::Ignore;
   std::wstring slug;               // Anchor: the heading slug, %XX decoded
-  std::filesystem::path path;      // Markdown, Picture: the file
+  std::filesystem::path path;      // Markdown, Pdf, Picture: the file
   std::wstring fragment;           // Markdown: "#slug" to jump to once shown, or empty
 };
 LinkAction ResolveLink(const std::filesystem::path& document, const std::wstring& target);

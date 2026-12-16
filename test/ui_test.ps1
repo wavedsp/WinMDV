@@ -522,7 +522,42 @@ try {
   $process = $null
   Assert ([WinMDVUI]::Setting((Join-Path $tabsProfile 'settings.ini'), 'Count') -eq '20') 'The session did not keep exactly 20 tabs.'
 
-  Write-Output 'PASS: WinMDV branding/About, Ayu Light/Dark switch, tabs, visible find next/previous and wraparound with search focus retained, divider release color, clean scroll margins after sidebar resize, agent-file reload, scroll preservation across a short intermediate version, single-instance opening, session/TOC restore, the 20-tab limit with warnings, two tab rows, tab tooltips, the tab right-click menu with Copy Full Path / Copy File Name, and the minimum window width.'
+  # PDF: the smoke test checks rendering, zoom and the hidden Markdown UI; the
+  # password-protected and damaged files must fail with their messages.
+  $pdfData = Join-Path $PSScriptRoot 'data'
+  $pdfProfile = Join-Path $Artifacts 'pdf-profile'
+  foreach ($case in @(
+      @{ File = 'pages.pdf'; Expect = 'PASS'; Detail = 'pdf_pages=5' },
+      @{ File = 'password.pdf'; Expect = 'FAIL'; Detail = 'password protected' },
+      @{ File = 'damaged.pdf'; Expect = 'FAIL'; Detail = '' })) {
+    $report = Join-Path $Artifacts ("pdf-smoke-" + $case.File + '.txt')
+    $arguments = @('--profile', "`"$pdfProfile`"", '--smoke-test', '--report', "`"$report`"", "`"$(Join-Path $pdfData $case.File)`"")
+    $smoke = Start-Process -FilePath $executable -ArgumentList $arguments -PassThru
+    if (!$smoke.WaitForExit(60000)) { Stop-Process -Id $smoke.Id; throw "PDF smoke test hung on $($case.File)." }
+    $text = Get-Content $report -Raw
+    Assert ($text.StartsWith($case.Expect) -and $text.Contains($case.Detail)) "PDF smoke test of $($case.File) gave: $text"
+  }
+  $process = Start-Reader -Files @($fixture, (Join-Path $pdfData 'pages.pdf')) -ProfileDirectory $pdfProfile
+  $window = $process.MainWindowHandle
+  $scale = [WinMDVUI]::GetDpiForWindow($window) / 96.0
+  $reader = [WinMDVUI]::GetDlgItem($window, 1)
+  $tree = [WinMDVUI]::GetDlgItem($window, 2)
+  $pdfView = [WinMDVUI]::GetDlgItem($window, 5)
+  Wait-Until { ([WinMDVUI]::Title($window)).StartsWith('pages.pdf') } 'The PDF tab is not active.'
+  Wait-Until { [WinMDVUI]::IsWindowVisible($pdfView) -and -not [WinMDVUI]::IsWindowVisible($reader) -and -not [WinMDVUI]::IsWindowVisible($tree) } 'The PDF view did not replace the reader and contents.'
+  Start-Sleep -Milliseconds 500
+  Save-Screenshot $window (Join-Path $Artifacts 'WinMDV-pdf.png')
+  [void][WinMDVUI]::SendMessage($window, 0x111, [IntPtr]111, [IntPtr]::Zero)   # LargerCommand zooms the PDF
+  [WinMDVUI]::Click($window, [int](30 * $scale), [int](20 * $scale))
+  Wait-Until { ([WinMDVUI]::Title($window)).StartsWith('reader-fixture.md') } 'Cannot switch from the PDF to the Markdown tab.'
+  Wait-Until { [WinMDVUI]::IsWindowVisible($reader) -and [WinMDVUI]::IsWindowVisible($tree) -and -not [WinMDVUI]::IsWindowVisible($pdfView) } 'The Markdown reader and contents did not come back after the PDF.'
+  Close-Reader $process
+  $process = $null
+  $pdfIni = Join-Path $pdfProfile 'settings.ini'
+  Assert ([int]([WinMDVUI]::Setting($pdfIni, 'Zoom1')) -gt 0) 'The PDF zoom was not kept for its tab.'
+  Assert ([WinMDVUI]::Setting($pdfIni, 'TextScale') -eq '100') 'Zooming the PDF changed the Markdown text size.'
+
+  Write-Output 'PASS: WinMDV branding/About, Ayu Light/Dark switch, tabs, visible find next/previous and wraparound with search focus retained, divider release color, clean scroll margins after sidebar resize, agent-file reload, scroll preservation across a short intermediate version, single-instance opening, session/TOC restore, the 20-tab limit with warnings, two tab rows, tab tooltips, the tab right-click menu with Copy Full Path / Copy File Name, the minimum window width, and PDF tabs (render, zoom, password/damaged messages, Markdown UI hidden and restored).'
   Write-Output "Screenshot and test profile: $Artifacts"
 } finally {
   if ($process) {

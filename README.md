@@ -4,10 +4,28 @@ WinMDV — MD File Viewer for Windows — is a fast, read-only Markdown reader
 written in plain Win32 C++20. It parses Markdown with MD4C, turns it straight
 into RTF and shows it in the RichEdit control that ships with Windows
 (Msftedit.dll), so it starts quickly, needs no runtime and stays small. Linux
-and macOS ports are [xmdv](../xmdv) and [macmdv](../macmdv).
+and macOS ports are [xmdv](../xmdv) and [macmdv](../macmdv). It also shows
+PDF files, with the PDF support built into Windows (Windows.Data.Pdf), so no
+extra DLL is needed.
 
 ## Features
 
+- PDF viewing: `.pdf` files (or any file starting with `%PDF-`) open in a tab
+  like Markdown files, from the Open dialog, the command line, drag and drop,
+  links, a second launch or the saved session. All pages are stacked with a
+  thin frame and shadow on the theme background, fitted to the window width
+  (never wider than 200 %). The text size control, Ctrl+Plus / Minus,
+  Ctrl+wheel and Ctrl+0 zoom from 20 % to 400 % or back to fit width, keeping
+  the page in view; the wheel, scroll bars, arrows, Page Up / Down, Space and
+  Home / End scroll. The status line shows "Page n of N" and the zoom, and the
+  page and zoom are remembered per tab. Pages are rendered on a worker thread,
+  only those in view and one either side, at zoom × DPI, with a small page
+  cache (12 pages / 200 MB); the window never waits for them. This is a simple
+  viewer: the page view takes the whole width, and Contents, Find, Edit
+  externally and Print are Markdown features muted while a PDF is shown.
+  Password-protected PDFs show "This PDF is password protected;
+  password-protected PDFs are not supported yet."; damaged ones show why they
+  cannot be opened. PDFs up to 512 MB
 - CommonMark plus the GitHub extensions enabled in MD4C: tables, task lists,
   strikethrough and permissive autolinks (URL, www and e-mail)
 - Headings, emphasis, inline code, fenced and indented code blocks, nested
@@ -88,17 +106,18 @@ and macOS ports are [xmdv](../xmdv) and [macmdv](../macmdv).
 
 ## Requirements
 
-- Windows 10 or 11, x64
+- Windows 10 or 11, x64 (PDF viewing uses Windows.Data.Pdf, part of Windows)
 - Visual Studio 2022 with the "Desktop development with C++" workload (MSVC
   x64 tools and the bundled CMake), or CMake 3.24 or newer on the `PATH`
 - Network access on first build: `get-dependencies.ps1` downloads MD4C at the
   commit pinned in `native-dependencies.json` and verifies its SHA-256
+- The Windows SDK headers for C++/WinRT (installed with the C++ workload)
 
 ## Build
 
 ```powershell
 .\build.ps1          # Release build, writes bin\WinMDV.exe and bin\WinMDV.wlx64
-.\build.ps1 -Test    # also runs the ctest suite (Markdown rendering tests)
+.\build.ps1 -Test    # also runs the ctest suite (Markdown rendering and PDF tests)
 .\build.ps1 -OutputDirectory D:\apps\WinMDV
 ```
 
@@ -152,8 +171,8 @@ WinMDV.exe [options] [file ...]
 | Ctrl+P | Print (Microsoft Print to PDF makes a PDF) |
 | Ctrl+R, F5 | Reload |
 | Ctrl+T | Switch between Ayu Dark and Ayu Light |
-| Ctrl+Plus / Ctrl+Minus / Ctrl+0 | Larger / smaller / normal text size |
-| Ctrl+wheel | Larger / smaller text size |
+| Ctrl+Plus / Ctrl+Minus / Ctrl+0 | Larger / smaller / normal text size (PDF: zoom in / out / fit width) |
+| Ctrl+wheel | Larger / smaller text size (PDF: zoom) |
 | F6 | Move focus between contents and document |
 | F1 | Help Topics |
 | Esc | Close the find bar |
@@ -163,20 +182,24 @@ WinMDV.exe [options] [file ...]
 Settings live in `%USERPROFILE%\.winmdv\settings.ini` (or the `--profile`
 folder). The file is created when it is missing and rewritten whenever tabs,
 the theme, the text size (`TextScale`, in percent), the window or the sidebar
-change.
+change. A PDF tab also stores its page (`Page<n>`, `PageOffset<n>` in
+thousandths of the page) and zoom (`Zoom<n>`, 0 for fit width).
 
 ## Supported files
 
-The Open dialog lists `*.md`, `*.markdown`, `*.mdown` and `*.txt` (plus All
-files). Dropped files and command-line arguments are opened whatever their
-extension and read as Markdown text. Relative links inside a document open in
-a new tab only when they end in `.md`, `.markdown` or `.txt`.
+The Open dialog lists all supported files, Markdown files (`*.md`,
+`*.markdown`, `*.mdown`, `*.txt`), PDF documents (`*.pdf`) and All files.
+Files ending in `.pdf` (any case) or with a `%PDF-<digit>` header at the start
+of a line in the first 1024 bytes are shown as PDF; dropped files and
+command-line arguments are otherwise opened whatever their extension and read
+as Markdown text. Relative links inside a document open in a new tab only when
+they end in `.md`, `.markdown`, `.txt` or `.pdf`.
 
 ## Limits
 
 - 20 open documents (two rows of 10 tabs)
 - 2000 entries in the contents sidebar
-- 64 MB per file
+- 64 MB per Markdown file, 512 MB per PDF
 - 32 MB per picture file; pictures above 2000 pixels are shrunk
 
 ## Total Commander Lister plugin
@@ -206,7 +229,8 @@ only while Total Commander is closed.
 The right-click menu has Copy, Select all, Back and the same settings. All
 other keys, such as Esc, N, P and the Lister menu keys, go to Lister.
 Clicking a link to another Markdown file opens it in the same window. Web and
-mail links open in the browser, and pictures open in the default viewer. The
+mail links open in the browser, and pictures and PDFs open in the default
+viewer. The
 document reloads when the file changes on disk.
 
 The plugin keeps `TextScale`, `SidebarWidth`, `TocVisible` and `Theme`

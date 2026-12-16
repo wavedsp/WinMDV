@@ -43,9 +43,15 @@ target_link_libraries(winmdv_document PUBLIC winmdv_parser gdi32)
 add_library(winmdv_reader STATIC src/reader.cpp src/pictures.cpp)
 target_link_libraries(winmdv_reader PUBLIC winmdv_document ole32 windowscodecs)
 
+# PDF pages through Windows.Data.Pdf (C++/WinRT from the Windows SDK); no extra DLL.
+add_library(winmdv_pdf STATIC src/pdfengine.cpp)
+target_include_directories(winmdv_pdf PUBLIC src)
+target_compile_definitions(winmdv_pdf PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+target_link_libraries(winmdv_pdf PUBLIC windowsapp)
+
 set(WINMDV_OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/bin" CACHE PATH "Executable and license output directory")
-add_executable(WinMDV WIN32 src/main.cpp src/helpwindow.cpp src/app.rc src/app.manifest)
-target_link_libraries(WinMDV PRIVATE winmdv_reader comctl32 comdlg32 shell32 shlwapi dwmapi ole32 uxtheme windowscodecs)
+add_executable(WinMDV WIN32 src/main.cpp src/helpwindow.cpp src/pdfview.cpp src/app.rc src/app.manifest)
+target_link_libraries(WinMDV PRIVATE winmdv_reader winmdv_pdf comctl32 comdlg32 shell32 shlwapi dwmapi ole32 uxtheme windowscodecs)
 set_target_properties(WinMDV PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${WINMDV_OUTPUT}"
   RUNTIME_OUTPUT_DIRECTORY_DEBUG "${WINMDV_OUTPUT}"
@@ -87,14 +93,19 @@ if(BUILD_TESTING)
   add_executable(winmdv_tests test/document_test.cpp)
   target_link_libraries(winmdv_tests PRIVATE winmdv_document user32)
   add_test(NAME markdown_rendering COMMAND winmdv_tests)
+  add_executable(winmdv_pdf_tests test/pdf_test.cpp)
+  target_link_libraries(winmdv_pdf_tests PRIVATE winmdv_pdf)
+  target_compile_definitions(winmdv_pdf_tests PRIVATE WINMDV_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/test/data")
+  add_test(NAME pdf_rendering COMMAND winmdv_pdf_tests)
 endif()
 
 if(MSVC)
-  foreach(target winmdv_document winmdv_reader WinMDV WinMDVLister)
+  foreach(target winmdv_document winmdv_reader winmdv_pdf WinMDV WinMDVLister)
     target_compile_options(${target} PRIVATE /W4 /WX /permissive- /utf-8 /EHsc)
   endforeach()
   if(BUILD_TESTING)
     target_compile_options(winmdv_tests PRIVATE /W4 /WX /permissive- /utf-8 /EHsc)
+    target_compile_options(winmdv_pdf_tests PRIVATE /W4 /WX /permissive- /utf-8 /EHsc)
   endif()
 endif()
 

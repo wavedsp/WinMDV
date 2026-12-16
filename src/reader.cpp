@@ -153,6 +153,8 @@ LinkAction ResolveLink(const std::filesystem::path& document, const std::wstring
   if (extension == L".md" || extension == L".markdown" || extension == L".txt") {
     action.kind = LinkAction::Kind::Markdown;
     if (fragment != std::wstring::npos) action.fragment = target.substr(fragment);
+  } else if (extension == L".pdf") {
+    action.kind = LinkAction::Kind::Pdf;
   } else if (extension == L".png" || extension == L".jpg" || extension == L".jpeg" ||
     extension == L".gif" || extension == L".webp" || extension == L".bmp" ||
     extension == L".tif" || extension == L".tiff" || extension == L".ico") {

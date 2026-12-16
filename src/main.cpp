@@ -25,6 +25,8 @@
 
 #include "document.h"
 #include "helpwindow.h"
+#include "pdfengine.h"
+#include "pdfview.h"
 #include "pictures.h"
 #include "reader.h"
 #include "resource.h"
@@ -81,6 +83,7 @@ constexpr UINT ScaleTimer = 4;
 constexpr UINT ScrollMessage = WM_APP + 1;   // sync the sidebar after RichEdit has scrolled
 constexpr UINT OpenMessage = WM_APP + 2;     // open files handed over by a second launch
 constexpr UINT WarnMessage = WM_APP + 3;     // report refused files once the window is up
+constexpr UINT PdfMessage = WM_APP + 4;      // the PDF view's page, zoom or load state changed
 
 // Toolbar and keyboard commands
 constexpr int OpenCommand = 100;
@@ -136,6 +139,11 @@ struct Tab {
   bool loaded = false;             // restored tabs load only when first shown
   int renderWidth = 0;             // twips the document was laid out for, 0 to force a render
   int renderScale = 0;             // text size it was rendered at
+  // A PDF is shown in the page view instead of the reader; it keeps its own
+  // page and zoom (0 = fit width) rather than a scroll offset and text size.
+  bool pdf = false;
+  winmdv::PdfPosition pdfPosition;
+  int pdfZoom = 0;
 };
 
 // A clickable area of the hand-painted chrome.
@@ -491,6 +499,10 @@ public:
   HWND splitter = nullptr;
   HWND search = nullptr;
   HWND tips = nullptr;             // tooltips with the full path of each tab
+  winmdv::PdfView pdfView;         // shown instead of the reader while a PDF is active
+  HWND pdfWindow = nullptr;
+  bool pdfShown = false;           // the layout is the PDF one
+  int smokeWaits = 0;              // smoke test checks spent waiting for a PDF to render
   HFONT font = nullptr;
   HFONT smallFont = nullptr;
   HFONT tocFont = nullptr;         // follows the text size
@@ -610,6 +622,18 @@ public:
       const auto suffix = std::to_wstring(i);
       write(L"File" + suffix, tabs[i].path.wstring());
       write(L"Scroll" + suffix, std::to_wstring(tabs[i].scroll.y));
+      if (tabs[i].pdf) {
+        // Page, thousandths of the way down it, and zoom (0 is fit width).
+        const auto& place = tabs[i].pdfPosition;
+        write(L"Page" + suffix, std::to_wstring(place.page));
+        write(L"PageOffset" + suffix,
+          std::to_wstring(std::clamp(static_cast<int>(place.fraction * 1000), 0, 999)));
+        write(L"Zoom" + suffix, std::to_wstring(tabs[i].pdfZoom));
+      } else {
+        for (const auto* key : {L"Page", L"PageOffset", L"Zoom"}) {
+          WritePrivateProfileStringW(L"WinMDV", (key + suffix).c_str(), nullptr, state.c_str());
+        }
+      }
       // Folded sections are stored by slug, so they survive edits that move
       // headings around. Slugs never contain a tab.
       std::wstring collapsed;
@@ -656,6 +680,13 @@ public:
       Tab tab;
       tab.path = path;
       tab.scroll.y = std::max(0, ReadNumber((L"Scroll" + suffix).c_str(), 0));
+      tab.pdf = winmdv::pdf::IsPdfFile(tab.path);
+      if (tab.pdf) {
+        tab.pdfPosition.page = std::max(0, ReadNumber((L"Page" + suffix).c_str(), 0));
+        tab.pdfPosition.fraction = std::clamp(ReadNumber((L"PageOffset" + suffix).c_str(), 0), 0, 999) / 1000.0;
+        const int zoom = ReadNumber((L"Zoom" + suffix).c_str(), 0);
+        tab.pdfZoom = zoom ? std::clamp(zoom, winmdv::PdfView::MinZoom, winmdv::PdfView::MaxZoom) : 0;
+      }
       std::wistringstream collapsed(ReadSetting(L"Collapsed" + suffix));
       std::wstring slug;
       while (std::getline(collapsed, slug, L'\t')) {
@@ -719,6 +750,10 @@ public:
   // approximately, by scaling their scroll offsets.
   void SetTextScale(int percent) {
     KillTimer(window, ScaleTimer);
+    if (PdfActive()) {
+      SetPdfZoom(SnapZoom(percent));
+      return;
+    }
     percent = SnapScale(percent);
     shownScale = percent;
     if (percent == textScale) {
@@ -763,12 +798,74 @@ public:
   void DragScale(int x) {
     const int width = std::max(1L, scaleTrack.right - scaleTrack.left);
     const int offset = std::clamp(x - static_cast<int>(scaleTrack.left), 0, width);
-    const int percent = SnapScale(winmdv::MinTextScale +
-      MulDiv(offset, winmdv::MaxTextScale - winmdv::MinTextScale, width));
+    const int low = ScaleMinimum(), high = ScaleMaximum();
+    const int value = low + MulDiv(offset, high - low, width);
+    const int percent = PdfActive() ? SnapZoom(value) : SnapScale(value);
     if (percent == shownScale) return;
     shownScale = percent;
     InvalidateRect(window, &scaleArea, FALSE);
     SetTimer(window, ScaleTimer, 150, nullptr);
+  }
+
+  // ===================== PDF zoom =======================
+  // While a PDF is active the text size control, its keys and Ctrl+wheel
+  // zoom the pages instead; `shownScale` then holds the zoom in effect.
+
+  bool PdfActive() const {
+    return active >= 0 && active < static_cast<int>(tabs.size()) && tabs[active].pdf;
+  }
+
+  int ScaleMinimum() const { return PdfActive() ? winmdv::PdfView::MinZoom : winmdv::MinTextScale; }
+  int ScaleMaximum() const { return PdfActive() ? winmdv::PdfView::MaxZoom : winmdv::MaxTextScale; }
+
+  static int SnapZoom(int percent) {
+    const int snapped = (percent + ScaleStep / 2) / ScaleStep * ScaleStep;
+    return std::clamp(snapped, winmdv::PdfView::MinZoom, winmdv::PdfView::MaxZoom);
+  }
+
+  // Percent, or 0 for fit width.
+  void SetPdfZoom(int percent) {
+    auto* tab = Current();
+    if (!tab || !tab->pdf) return;
+    tab->pdfZoom = percent;
+    pdfView.SetZoom(percent);
+    PdfChanged();
+    Save();
+  }
+
+  // Ctrl+0 and the percentage: 100 % text, or fit width for a PDF.
+  void ResetScale() {
+    if (PdfActive()) {
+      KillTimer(window, ScaleTimer);
+      SetPdfZoom(0);
+    } else SetTextScale(100);
+  }
+
+  // The page view reported a new page, zoom or load state.
+  void PdfChanged() {
+    auto* tab = Current();
+    if (!tab || !tab->pdf) return;
+    const auto& pdf = pdfView.State();
+    if (!draggingScale && pdf.zoom > 0) shownScale = pdf.zoom;
+    std::wstring text;
+    switch (pdf.phase) {
+      case winmdv::PdfState::Phase::Ready:
+        text = L"Page " + std::to_wstring(pdf.page) + L" of " + std::to_wstring(pdf.pages) +
+          L"  |  " + std::to_wstring(pdf.zoom) + L"%" + (pdf.fitWidth ? L" (fit width)" : L"") +
+          L"  |  " + tab->path.wstring();
+        break;
+      case winmdv::PdfState::Phase::Failed:
+        text = L"Cannot open PDF: " + pdf.message + L"  |  " + tab->path.wstring();
+        break;
+      default:
+        text = L"Opening " + tab->path.wstring() + L"...";
+        break;
+    }
+    if (text != status) {
+      status = std::move(text);
+      InvalidateRect(window, nullptr, FALSE);
+    }
+    InvalidateRect(window, &scaleArea, FALSE);
   }
 
   // A wheel notch is one step; precision wheels send part notches, which
@@ -839,6 +936,8 @@ public:
       WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
       0, 0, 0, 0, window, reinterpret_cast<HMENU>(4), nullptr, nullptr);
     if (!reader || !tree || !splitter || !search) throw std::runtime_error("Cannot create native controls.");
+    pdfWindow = pdfView.Create(window, 5, PdfMessage);
+    if (!pdfWindow) throw std::runtime_error("Cannot create the PDF view.");
     tips = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
       CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, window, nullptr, nullptr, nullptr);
     SendMessageW(tree, CCM_SETUNICODEFORMAT, TRUE, 0);
@@ -882,6 +981,7 @@ public:
     TreeView_SetTextColor(tree, colors->foreground);
     TreeView_SetLineColor(tree, colors->muted);
     SendMessageW(reader, EM_SETBKGNDCOLOR, 0, colors->background);
+    pdfView.SetColors(colors->background, Mix(colors->background, colors->foreground, 25), colors->foreground);
     if (editBrush) DeleteObject(editBrush);
     if (dialogBrush) DeleteObject(dialogBrush);
     editBrush = CreateSolidBrush(colors->surface);
@@ -909,26 +1009,43 @@ public:
     return rect;
   }
 
+  // The contents sidebar and the find bar belong to Markdown. A PDF hides
+  // them without forgetting whether they were open.
+  bool TocShown() const { return tocVisible && !PdfActive(); }
+  bool FindShown() const { return findVisible && !PdfActive(); }
+
   // Top to bottom: tab strip of one or two 38 pixel rows, toolbar 40,
   // optional find bar 36, then the sidebar and reader, then the status
-  // line 25 (96 dpi pixels).
+  // line 25 (96 dpi pixels). A PDF takes the place of the sidebar and reader.
   void Layout() {
     const auto rect = Client();
     layoutRows = TabRows();
+    const bool pdf = PdfActive();
+    const bool toc = TocShown();
+    const bool find = FindShown();
     const int strip = StripHeight();
-    const int top = strip + Px(40 + (findVisible ? 36 : 0));
+    const int top = strip + Px(40 + (find ? 36 : 0));
     const int bottom = std::max(top, static_cast<int>(rect.bottom) - Px(25));
     // Whatever the saved width, leave the reader at least 320 pixels.
     const int maximum = std::max(Px(180), static_cast<int>(rect.right) - Px(320));
-    actualSidebar = tocVisible ? std::min(Px(sidebarWidth), maximum) : 0;
-    ShowWindow(tree, tocVisible ? SW_SHOW : SW_HIDE);
-    ShowWindow(splitter, tocVisible ? SW_SHOW : SW_HIDE);
-    ShowWindow(search, findVisible ? SW_SHOW : SW_HIDE);
+    actualSidebar = toc ? std::min(Px(sidebarWidth), maximum) : 0;
+    const int left = actualSidebar + (toc ? Px(4) : 0);
+    MoveWindow(pdfWindow, left, top, std::max(0, static_cast<int>(rect.right) - left), bottom - top, TRUE);
+    if (pdf != pdfShown) {
+      pdfShown = pdf;
+      const HWND focus = GetFocus();
+      ShowWindow(pdfWindow, pdf ? SW_SHOW : SW_HIDE);
+      ShowWindow(reader, pdf ? SW_HIDE : SW_SHOW);
+      if (pdf && (focus == reader || focus == search || focus == tree)) SetFocus(pdfWindow);
+      else if (!pdf && focus == pdfWindow) SetFocus(reader);
+    }
+    ShowWindow(tree, toc ? SW_SHOW : SW_HIDE);
+    ShowWindow(splitter, toc ? SW_SHOW : SW_HIDE);
+    ShowWindow(search, find ? SW_SHOW : SW_HIDE);
     // Keep the tree's painting and scroll blits outside the divider's hit area.
     MoveWindow(tree, 0, top + Px(32), std::max(0, actualSidebar - Px(4)),
       std::max(0, bottom - top - Px(32)), TRUE);
     MoveWindow(splitter, actualSidebar - Px(4), top, Px(8), bottom - top, TRUE);
-    const int left = actualSidebar + (tocVisible ? Px(4) : 0);
     // Keep vertical padding outside RichEdit so table scroll blits cannot draw into it.
     const int padding = Px(18);
     MoveWindow(reader, left, top + padding, std::max(0, static_cast<int>(rect.right) - left),
@@ -968,6 +1085,14 @@ public:
   // before it is hidden, reloaded or saved.
   void CaptureScroll() {
     if (auto* tab = Current()) {
+      if (tab->pdf) {
+        // Only while this tab's file is the one in the view and laid out.
+        if (pdfView.Path() == tab->path && pdfView.State().phase == winmdv::PdfState::Phase::Ready) {
+          tab->pdfPosition = pdfView.Position();
+          tab->pdfZoom = pdfView.Zoom();
+        }
+        return;
+      }
       POINT position{};
       SendMessageW(reader, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&position));
       // Still parked where a shorter reload clamped it: keep the wanted place.
@@ -1008,6 +1133,7 @@ public:
     else {
       Tab tab;
       tab.path = path;
+      tab.pdf = winmdv::pdf::IsPdfFile(path);
       tabs.push_back(std::move(tab));
       active = static_cast<int>(tabs.size()) - 1;
     }
@@ -1111,9 +1237,12 @@ public:
 
   void Welcome() {
     SyncTabRows();
+    if (!pdfView.Path().empty()) pdfView.Close();
+    if (pdfShown) Layout();
+    shownScale = textScale;
     SetWindowTextW(window, L"WinMDV");
     SetWindowTextW(reader, L"WinMDV\r\rMD File Viewer for Windows\r\r"
-      L"Open Markdown files with Ctrl+O, or drop files into this window.\r\r"
+      L"Open Markdown and PDF files with Ctrl+O, or drop files into this window.\r\r"
       L"Ctrl+F  Find     Ctrl+Tab  Switch tabs     Ctrl+W  Close tab\r"
       L"Drag a tab to move it\r"
       L"Ctrl+B  Toggle contents     Ctrl+E  Edit externally\r"
@@ -1254,6 +1383,15 @@ public:
     if (!tab) return;
     SyncTabRows();
     SetWindowTextW(window, (tab->path.filename().wstring() + L" - WinMDV").c_str());
+    if (tab->pdf != pdfShown) Layout();
+    if (tab->pdf) {
+      ShowPdf(*tab, reload);
+      return;
+    }
+    // The page view keeps nothing for Markdown tabs; a PDF tab opens its
+    // file again when it is next shown.
+    if (!pdfView.Path().empty()) pdfView.Close();
+    shownScale = textScale;
     try {
       if (tab->loaded && !reload) {
         std::error_code error;
@@ -1314,6 +1452,30 @@ public:
         treeItems.clear();
       }
     }
+    InvalidateRect(window, nullptr, FALSE);
+  }
+
+  // Shows a PDF tab in the page view. Reading and rendering happen on the
+  // view's worker thread; the status line follows through PdfChanged. The
+  // file is opened again when it is new to the view, when asked to reload,
+  // or when it has changed on disk, keeping the page in view.
+  void ShowPdf(Tab& tab, bool reload) {
+    std::error_code error;
+    const auto modified = std::filesystem::last_write_time(tab.path, error);
+    const auto size = error ? 0 : std::filesystem::file_size(tab.path, error);
+    if (!error) {
+      if (tab.loaded && (modified != tab.modified || size != tab.size)) reload = true;
+      tab.modified = modified;
+      tab.size = size;
+    }
+    tab.loaded = true;
+    const bool fresh = pdfView.Path() != tab.path;
+    if (fresh) pdfView.Open(tab.path, tab.pdfPosition, tab.pdfZoom, false);
+    else if (reload) pdfView.Open(tab.path, tab.pdfPosition, tab.pdfZoom, true);
+    TreeView_DeleteAllItems(tree);
+    treeItems.clear();
+    if (fresh && GetFocus() != splitter && IsWindowVisible(window)) SetFocus(pdfWindow);
+    PdfChanged();
     InvalidateRect(window, nullptr, FALSE);
   }
 
@@ -1478,6 +1640,7 @@ public:
   // Searches from the current selection and wraps round once. `restart`
   // searches from the top, used while the user is still typing the query.
   void Find(bool backwards, bool restart = false) {
+    if (PdfActive()) return;
     const auto query = WindowText(search);
     if (query.empty()) return;
     CHARRANGE selection{};
@@ -1506,7 +1669,9 @@ public:
     std::vector<wchar_t> buffer(65536, L'\0');   // room for a large multiple selection
     OPENFILENAMEW dialog{sizeof(dialog)};
     dialog.hwndOwner = window;
-    dialog.lpstrFilter = L"Markdown files\0*.md;*.markdown;*.mdown;*.txt\0All files\0*.*\0";
+    dialog.lpstrFilter = L"All supported (*.md;*.markdown;*.mdown;*.txt;*.pdf)\0*.md;*.markdown;*.mdown;*.txt;*.pdf\0"
+      L"Markdown files (*.md;*.markdown;*.mdown;*.txt)\0*.md;*.markdown;*.mdown;*.txt\0"
+      L"PDF documents (*.pdf)\0*.pdf\0All files\0*.*\0";
     dialog.lpstrFile = buffer.data();
     dialog.nMaxFile = static_cast<DWORD>(buffer.size());
     dialog.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
@@ -1629,7 +1794,7 @@ public:
     MessageBoxW(window, message.c_str(), L"Edit externally", MB_OK | MB_ICONWARNING);
   }
 
-  // Links are checked by winmdv::ResolveLink. Markdown opens in a tab.
+  // Links are checked by winmdv::ResolveLink. Markdown and PDF open in a tab.
   void OpenLink(const std::wstring& target) {
     const auto* tab = Current();
     if (!tab || target.empty()) return;
@@ -1646,7 +1811,8 @@ public:
       case winmdv::LinkAction::Kind::Web:
         ShellExecuteW(window, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
-      case winmdv::LinkAction::Kind::Markdown: {
+      case winmdv::LinkAction::Kind::Markdown:
+      case winmdv::LinkAction::Kind::Pdf: {
         CaptureScroll();
         AddPath(link.path);
         // Refused at the tab limit: the fragment belongs to the other file,
@@ -1708,6 +1874,7 @@ public:
   }
 
   void Command(int command) {
+    if (!Available(command)) return;
     switch (command) {
       case OpenCommand: OpenDialog(); break;
       case FindCommand:
@@ -1738,7 +1905,7 @@ public:
       case ThemeCommand: ToggleTheme(); break;
       case SmallerCommand: SetTextScale(shownScale - ScaleStep); break;
       case LargerCommand: SetTextScale(shownScale + ScaleStep); break;
-      case ResetScaleCommand: SetTextScale(100); break;
+      case ResetScaleCommand: ResetScale(); break;
       case CopyNameCommand:
       case CopyPathCommand:
       case RevealCommand:
@@ -1827,8 +1994,16 @@ public:
       L"mail links open in your browser or mail program.\n"
       L"- Local pictures are shown in the text; click one to open it.\n"
       L"- A file that changes on disk reloads by itself and keeps your place.\n"
+      L"## PDF documents\n"
+      L"- PDF files open in tabs like Markdown files: all pages one under another, fitted to the window width. "
+      L"Scroll with the wheel, the scroll bars or the arrow, Page Up/Down, Space, Home and End keys.\n"
+      L"- The text size control, Ctrl+Plus/Minus and Ctrl+wheel zoom the pages from 20% to 400%; Ctrl+0 or a click "
+      L"on the percentage fits the width again.\n"
+      L"- The status line shows the page and the zoom. PDFs are shown by the PDF support built into Windows.\n"
+      L"- Contents, Find, Edit externally and Print are for Markdown and are muted while a PDF is shown. "
+      L"Password-protected PDFs are not supported yet.\n"
       L"## Toolbar\n"
-      L"Open\tOpen one or more Markdown files\n"
+      L"Open\tOpen one or more Markdown or PDF files\n"
       L"Find\tShow the find bar\n"
       L"Edit externally\tOpen the file in Notepad at the line you are reading (or in your .md editor)\n"
       L"Reload\tRead the file again\n"
@@ -1894,17 +2069,18 @@ public:
       else if (key >= '1' && key <= '9') SwitchTab(static_cast<int>(key - '1'));
       else if (key == VK_OEM_PLUS || key == VK_ADD) SetTextScale(shownScale + ScaleStep);
       else if (key == VK_OEM_MINUS || key == VK_SUBTRACT) SetTextScale(shownScale - ScaleStep);
-      else if (key == '0' || key == VK_NUMPAD0) SetTextScale(100);
+      else if (key == '0' || key == VK_NUMPAD0) ResetScale();
       else return false;
       return true;
     }
     if (key == VK_F3) { Find(shift); return true; }
     if (key == VK_F1) { Command(HelpCommand); return true; }
     if (key == VK_F5) { Command(ReloadCommand); return true; }
-    if (findVisible && key == VK_ESCAPE) { Command(HideFindCommand); return true; }
+    if (FindShown() && key == VK_ESCAPE) { Command(HideFindCommand); return true; }
     if (message.hwnd == search && key == VK_RETURN) { Find(shift); return true; }
     if (key == VK_F6) {
-      SetFocus(GetFocus() == tree ? reader : tree);
+      const HWND document = PdfActive() ? pdfWindow : reader;
+      SetFocus(TocShown() && GetFocus() != tree ? tree : document);
       return true;
     }
     return false;
@@ -1962,11 +2138,13 @@ public:
     scaleArea = {smaller.left, top, percent.right, bottom};
 
     const int width = track.right - track.left;
+    const int low = ScaleMinimum(), high = ScaleMaximum();
     const auto at = [&](int scale) {
-      return static_cast<int>(track.left) + MulDiv(scale - winmdv::MinTextScale, width,
-        winmdv::MaxTextScale - winmdv::MinTextScale);
+      return static_cast<int>(track.left) + MulDiv(std::clamp(scale, low, high) - low, width, high - low);
     };
     const int thumb = at(shownScale);
+    // A PDF at fit width shows its zoom muted, like text at 100 %.
+    const bool usual = PdfActive() ? pdfView.Zoom() == 0 : shownScale == 100;
     Fill(dc, {track.left, middle - Px(1), track.right, middle + Px(1)}, colors->surface);
     Fill(dc, {track.left, middle - Px(1), thumb, middle + Px(1)}, colors->accent);
     const int normal = at(100);
@@ -1979,7 +2157,7 @@ public:
     Text(dc, L"A", larger, Hot(LargerCommand) ? colors->accent : colors->muted, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
     SelectObject(dc, previous);
     Text(dc, std::to_wstring(shownScale) + L"%", percent,
-      Hot(ResetScaleCommand) ? colors->accent : shownScale == 100 ? colors->muted : colors->foreground,
+      Hot(ResetScaleCommand) ? colors->accent : usual ? colors->muted : colors->foreground,
       DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
 
     hits.push_back({smaller, SmallerCommand});
@@ -1997,8 +2175,12 @@ public:
   }
 
   // Commands that need an open file; without one they are drawn muted and
-  // never highlighted.
+  // never highlighted. Contents, find, editing and printing work on Markdown
+  // only, so they are muted while a PDF is shown.
   bool Available(int command) const {
+    if (PdfActive() && (command == FindCommand || command == HideFindCommand || command == FindNextCommand ||
+      command == FindPreviousCommand || command == EditCommand || command == PrintCommand || command == TocCommand))
+      return false;
     return active >= 0 || (command != EditCommand && command != ReloadCommand && command != PrintCommand);
   }
 
@@ -2081,12 +2263,12 @@ public:
       const bool hot = available && Hot(command);
       Fill(dc, rect, hot ? Mix(colors->surface, colors->accent, colors->dark ? 22 : 18) : colors->surface);
       if (hot) Fill(dc, {rect.left, rect.bottom - Px(2), rect.right, rect.bottom}, colors->accent);
-      Text(dc, label, rect, !available ? colors->muted : command == TocCommand && tocVisible ? colors->accent : colors->foreground,
+      Text(dc, label, rect, !available ? colors->muted : command == TocCommand && TocShown() ? colors->accent : colors->foreground,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER);
       hits.push_back({rect, command});
       x += buttonWidth + Px(7);
     }
-    if (findVisible) {
+    if (FindShown()) {
       const int right = static_cast<int>(client.right);
       Text(dc, L"Previous", {right - Px(215), strip + Px(42), right - Px(130), strip + Px(74)},
         Hot(FindPreviousCommand) ? colors->accent : colors->foreground);
@@ -2098,9 +2280,9 @@ public:
       hits.push_back({{right - Px(130), strip + Px(42), right - Px(65), strip + Px(76)}, FindNextCommand});
       hits.push_back({{right - Px(65), strip + Px(42), right - Px(5), strip + Px(76)}, HideFindCommand});
     }
-    const int top = strip + Px(40 + (findVisible ? 36 : 0));
+    const int top = strip + Px(40 + (FindShown() ? 36 : 0));
     const int bottom = static_cast<int>(client.bottom) - Px(25);
-    if (tocVisible) {
+    if (TocShown()) {
       Fill(dc, {0, top, actualSidebar, bottom}, colors->sidebar);
       SelectObject(dc, smallFont);
       Text(dc, L"CONTENTS", {Px(14), top, actualSidebar - Px(14), top + Px(32)}, colors->muted);
@@ -2124,8 +2306,10 @@ public:
       auto* info = reinterpret_cast<NMTTDISPINFOW*>(header);
       const auto index = static_cast<size_t>(header->idFrom) - 1;
       if (header->idFrom == TextScaleTip) {
-        tipText = L"Text size of the document and contents\n"
-          L"Ctrl+Plus / Ctrl+Minus or Ctrl+wheel; click the percentage for 100%";
+        tipText = PdfActive()
+          ? L"Zoom of the PDF pages\nCtrl+Plus / Ctrl+Minus or Ctrl+wheel; click the percentage to fit the width"
+          : L"Text size of the document and contents\n"
+            L"Ctrl+Plus / Ctrl+Minus or Ctrl+wheel; click the percentage for 100%";
         // Lets the tooltip break the text at the \n.
         SendMessageW(tips, TTM_SETMAXTIPWIDTH, 0, Px(420));
       } else tipText = index < tabs.size() ? tabs[index].path.wstring() : std::wstring{};
@@ -2182,35 +2366,13 @@ public:
     std::ostringstream report;
     try {
       auto* tab = Current();
-      if (!tab || !tab->loaded) throw std::runtime_error("No document loaded.");
-      const auto text = RichText(reader);
-      for (const auto& heading : tab->document.headings) {
-        const auto at = static_cast<size_t>(heading.position);
-        if (text.substr(at, heading.title.size()) != heading.title) throw std::runtime_error("Incorrect heading navigation position.");
-      }
-      const auto initialCount = tabs.size();
-      const auto path = tab->path;
-      OpenPath(path);
-      if (tabs.size() != initialCount) throw std::runtime_error("Duplicate file tab.");
-      const int oldWidth = sidebarWidth;
-      ResizeSidebar(Px(380));
-      if (sidebarWidth != 380) throw std::runtime_error("Sidebar resizing failed.");
-      ResizeSidebar(Px(oldWidth));
-      if (!tab->document.headings.empty()) {
-        JumpToHeading(tab->document.headings.size() - 1);
-        CHARRANGE range{};
-        SendMessageW(reader, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&range));
-        if (range.cpMin != tab->document.headings.back().position) throw std::runtime_error("TOC jump failed.");
-        SetWindowTextW(search, tab->document.headings.front().title.c_str());
-        Find(false, true);
-        SendMessageW(reader, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&range));
-        if (range.cpMin != tab->document.headings.front().position) throw std::runtime_error("Search failed.");
-      }
-      report << "PASS\nheadings=" << tab->document.headings.size()
-        << "\ncharacters=" << text.size() << "\nstartup_ms=" << startupMs
-        << "\nsidebar_resize=pass\ntoc_navigation=pass\nsearch=pass\nduplicate_tabs=pass\n";
-      POINT top{};
-      SendMessageW(reader, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&top));
+      if (tab && tab->pdf) {
+        // The pages load and render on the worker thread: look again later.
+        if (!SmokePdf(*tab, report)) {
+          SetTimer(window, SmokeTimer, 250, nullptr);
+          return;
+        }
+      } else SmokeMarkdown(tab, report);
     } catch (const std::exception& error) {
       report << "FAIL\n" << error.what() << "\n";
       smokeResult = 1;
@@ -2220,6 +2382,69 @@ public:
       output << report.str();
     }
     if (!options.report.empty()) PostMessageW(window, WM_CLOSE, 0, 0);
+  }
+
+  void SmokeMarkdown(Tab* tab, std::ostringstream& report) {
+    if (!tab || !tab->loaded) throw std::runtime_error("No document loaded.");
+    const auto text = RichText(reader);
+    for (const auto& heading : tab->document.headings) {
+      const auto at = static_cast<size_t>(heading.position);
+      if (text.substr(at, heading.title.size()) != heading.title) throw std::runtime_error("Incorrect heading navigation position.");
+    }
+    const auto initialCount = tabs.size();
+    const auto path = tab->path;
+    OpenPath(path);
+    if (tabs.size() != initialCount) throw std::runtime_error("Duplicate file tab.");
+    const int oldWidth = sidebarWidth;
+    ResizeSidebar(Px(380));
+    if (sidebarWidth != 380) throw std::runtime_error("Sidebar resizing failed.");
+    ResizeSidebar(Px(oldWidth));
+    if (!tab->document.headings.empty()) {
+      JumpToHeading(tab->document.headings.size() - 1);
+      CHARRANGE range{};
+      SendMessageW(reader, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&range));
+      if (range.cpMin != tab->document.headings.back().position) throw std::runtime_error("TOC jump failed.");
+      SetWindowTextW(search, tab->document.headings.front().title.c_str());
+      Find(false, true);
+      SendMessageW(reader, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&range));
+      if (range.cpMin != tab->document.headings.front().position) throw std::runtime_error("Search failed.");
+    }
+    report << "PASS\nheadings=" << tab->document.headings.size()
+      << "\ncharacters=" << text.size() << "\nstartup_ms=" << startupMs
+      << "\nsidebar_resize=pass\ntoc_navigation=pass\nsearch=pass\nduplicate_tabs=pass\n";
+    POINT top{};
+    SendMessageW(reader, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&top));
+  }
+
+  // A PDF tab: waits (returning false) until the pages in view are drawn,
+  // then checks zoom, fit width, the Markdown-only UI and tab
+  // de-duplication. A PDF that cannot be opened fails with its message.
+  bool SmokePdf(Tab& tab, std::ostringstream& report) {
+    const auto& pdf = pdfView.State();
+    if (pdf.phase == winmdv::PdfState::Phase::Failed) throw std::runtime_error(winmdv::ToUtf8(pdf.message));
+    if (pdf.phase != winmdv::PdfState::Phase::Ready || !pdf.rendered) {
+      if (++smokeWaits > 120) throw std::runtime_error("The PDF did not render within 30 seconds.");
+      return false;
+    }
+    if (pdf.pages < 1 || pdf.page < 1 || pdf.page > pdf.pages) throw std::runtime_error("Wrong PDF page count or page.");
+    if (!pdf.fitWidth && tab.pdfZoom == 0) throw std::runtime_error("PDF did not open at fit width.");
+    if (IsWindowVisible(reader) || IsWindowVisible(tree) || !IsWindowVisible(pdfWindow))
+      throw std::runtime_error("The Markdown reader or contents are shown with a PDF.");
+    if (Available(FindCommand) || Available(PrintCommand) || Available(TocCommand))
+      throw std::runtime_error("Markdown-only commands are available with a PDF.");
+    const int fit = pdf.zoom;
+    const auto pages = pdf.pages;
+    Command(LargerCommand);
+    if (pdfView.State().fitWidth || pdfView.State().zoom != SnapZoom(fit + ScaleStep) || shownScale != pdfView.State().zoom)
+      throw std::runtime_error("PDF zoom failed.");
+    Command(ResetScaleCommand);
+    if (!pdfView.State().fitWidth || pdfView.State().zoom != fit) throw std::runtime_error("PDF fit width failed.");
+    const auto initialCount = tabs.size();
+    OpenPath(tab.path);
+    if (tabs.size() != initialCount) throw std::runtime_error("Duplicate file tab.");
+    report << "PASS\npdf_pages=" << pages << "\npdf_fit_zoom=" << fit << "\nstartup_ms=" << startupMs
+      << "\npdf_zoom=pass\npdf_fit_width=pass\nmarkdown_ui_hidden=pass\nduplicate_tabs=pass\n";
+    return true;
   }
 
   // ===================== Subclass procedures =======================
@@ -2348,6 +2573,7 @@ public:
         case ScrollMessage: app->FollowScroll(); return 0;
         case OpenMessage: app->OpenIncoming(); return 0;
         case WarnMessage: app->WarnRefused(); return 0;
+        case PdfMessage: app->PdfChanged(); return 0;
         case WM_NOTIFY: app->Notify(reinterpret_cast<NMHDR*>(lParam)); return 0;
         case WM_NOTIFYFORMAT: return NFR_UNICODE;
         case WM_COMMAND:
