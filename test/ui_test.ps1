@@ -327,7 +327,7 @@ try {
   } 'About dialog did not open.'
   Assert (([WinMDVUI]::Text([WinMDVUI]::GetDlgItem($dialog, 201))) -eq 'WinMDV') 'About shows the wrong product name.'
   Assert (([WinMDVUI]::Text([WinMDVUI]::GetDlgItem($dialog, 202))) -eq 'MD File Viewer for Windows') 'About shows the wrong description.'
-  Assert (([WinMDVUI]::Text([WinMDVUI]::GetDlgItem($dialog, 203))) -eq 'Version 1.0.0') 'About version is incorrect.'
+  Assert (([WinMDVUI]::Text([WinMDVUI]::GetDlgItem($dialog, 203))) -eq "Version $((Get-Item -LiteralPath $Executable).VersionInfo.ProductVersion)") 'About version does not match the file version.'
   Assert (![WinMDVUI]::IsWindowEnabled($window)) 'About did not behave as a modal dialog.'
   Save-Screenshot $dialog (Join-Path $Artifacts 'WinMDV-about.png')
   [void][WinMDVUI]::SendMessage($dialog, 0x111, [IntPtr]1, [IntPtr]::Zero)

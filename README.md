@@ -1,4 +1,4 @@
-# WinMDV 1.0.0
+# WinMDV
 
 WinMDV — MD File Viewer for Windows — is a fast, read-only Markdown reader
 written in plain Win32 C++20. It parses Markdown with MD4C, turns it straight
@@ -120,6 +120,10 @@ extra DLL is needed.
 .\build.ps1 -Test    # also runs the ctest suite (Markdown rendering and PDF tests)
 .\build.ps1 -OutputDirectory D:\apps\WinMDV
 ```
+
+The version is set in one place, the three numbers in `src\version.h`. The
+About dialog, the file properties, CMake's `project(VERSION)` and the
+manifest all take it from there.
 
 `build.ps1` first runs `get-dependencies.ps1`, which unpacks MD4C into the
 git-ignored `native\md4c` folder. The archive is taken, in order, from the

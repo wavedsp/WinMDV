@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.24)
-project(WinMDV VERSION 1.0.0 LANGUAGES C CXX RC)
+# The version is set only in src/version.h.
+file(STRINGS src/version.h WINMDV_VERSION_LINES REGEX "^#define WINMDV_VERSION_(MAJOR|MINOR|PATCH) +[0-9]+")
+string(REGEX REPLACE ".*MAJOR +([0-9]+).*MINOR +([0-9]+).*PATCH +([0-9]+).*" "\\1.\\2.\\3" WINMDV_VERSION "${WINMDV_VERSION_LINES}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/version.h)
+project(WinMDV VERSION ${WINMDV_VERSION} LANGUAGES C CXX RC)
 
 if(NOT WIN32)
   message(FATAL_ERROR "WinMDV requires Windows.")
@@ -50,7 +54,8 @@ target_compile_definitions(winmdv_pdf PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEA
 target_link_libraries(winmdv_pdf PUBLIC windowsapp)
 
 set(WINMDV_OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/bin" CACHE PATH "Executable and license output directory")
-add_executable(WinMDV WIN32 src/main.cpp src/helpwindow.cpp src/pdfview.cpp src/app.rc src/app.manifest)
+configure_file(src/app.manifest.in "${CMAKE_CURRENT_BINARY_DIR}/app.manifest" @ONLY)
+add_executable(WinMDV WIN32 src/main.cpp src/helpwindow.cpp src/pdfview.cpp src/app.rc "${CMAKE_CURRENT_BINARY_DIR}/app.manifest")
 target_link_libraries(WinMDV PRIVATE winmdv_reader winmdv_pdf comctl32 comdlg32 shell32 shlwapi dwmapi ole32 uxtheme windowscodecs)
 set_target_properties(WinMDV PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${WINMDV_OUTPUT}"
